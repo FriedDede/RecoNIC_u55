@@ -2,8 +2,22 @@
 
 package dpa_pkg; import axi_pkg::*;
 
-// COMPUTE ENGINE PARAMETERS
 
+// DPA PARAMETERS
+localparam  N_LANES = 1;
+localparam  ENABLE_CACHE = 0;
+// Host AXI-Lite: each lane owns a DESC_MEM_ADDR_WIDTH window of the CL register space
+// (lane i at BAR2 0x410000 + i * 2**DESC_MEM_ADDR_WIDTH). The crossbar decodes a 64 KB window
+// at 0x10000 (reconic_axil_crossbar.tcl M02): at most 16 lanes.
+localparam int unsigned DESC_MEM_ADDR_WIDTH = 12; // 4 KB descriptor memory per lane
+localparam int unsigned MAX_LANES           = 16;
+// Device memory: each lane gets a 2 GB HBM block picked by LANE_ID (dpa_lane i_dram_remap).
+// 16 GB HBM = 8 blocks, but only one stack (4 blocks) is used for now: at most 4 lanes.
+localparam int unsigned MAX_HBM_LANES       = 4;
+
+
+
+// DPA_LANE COMPUTE ENGINE PARAMETERS
 localparam BOOT_ADDR            = 32'h0000_0000;
 localparam CORE_NUMBER          = 1;
 localparam CLUSTER_NUMBER       = 1;

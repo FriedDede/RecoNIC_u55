@@ -95,11 +95,13 @@ vlog -64 -sv -L xpm -L $(xil_lib ernic) +define+DEBUG $CE_DEFINE -work reco -f .
 "$root_dir/hw/reconic/utilities/rn_reg_control.sv" \
 "$root_dir/hw/reconic/packet_classification/packet_classification.sv" \
 "$root_dir/hw/reconic/packet_classification/packet_filter.sv" \
-"$root_dir/hw/reconic/compute/lookside/compute_logic_wrapper.sv" \
+"$root_dir/hw/reconic/compute/dpa/dpa_lane.sv" \
+"$root_dir/hw/reconic/compute/dpa/dpa_wrapper.sv" \
 "$root_dir/hw/reconic/compute/lookside/control_command_processor.sv" \
 "$root_dir/hw/open-nic-shell/src/utility/axi_interconnect_to_dev_mem.sv" \
 "$root_dir/hw/open-nic-shell/src/utility/axi_interconnect_to_sys_mem.sv" \
 "$root_dir/hw/reconic/plugs/rdma_onic_plugin/reconic_address_map.sv" \
+"$root_dir/hw/reconic/rmt_menshen/menshen_wrapper.sv" \
 "$root_dir/hw/reconic/top/reconic.sv" \
 "$root_dir/hw/reconic/plugs/rdma_onic_plugin/box_250mhz.sv" \
 "$root_dir/hw/reconic/plugs/rdma_onic_plugin/rdma_onic_plugin.sv"
@@ -115,6 +117,7 @@ vlog -64 -sv +define+DEBUG -L xpm -work reco \
 "$sim_dir/src/rn_tb_generator.sv" \
 "$sim_dir/src/rn_tb_driver.sv" \
 "$sim_dir/src/rn_tb_checker.sv" \
+"$sim_dir/src/rn_tb_h2c.sv" \
 "$sim_dir/src/rn_tb_top.sv" \
 "$sim_dir/src/cl_tb_top.sv" \
 "$sim_dir/src/rn_tb_2rdma_top.sv" \

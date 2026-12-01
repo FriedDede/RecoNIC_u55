@@ -359,9 +359,10 @@ dict for {ip ip_dir} $ip_dict {
 }
 
 # Read the HBM block diagram
-source ${src_dir}/mem_ctrl/au55c/vivado_ip/hbm_interface.tcl
-make_wrapper -files [get_files ${top_build_dir}/open_nic_shell.srcs/sources_1/bd/hbm_bd/hbm_bd.bd] -top
-add_files -norecurse ${top_build_dir}/open_nic_shell.gen/sources_1/bd/hbm_bd/hdl/hbm_bd_wrapper.v
+# 6 AXI ports (QDMA, system -> device, 4 DPA lanes), each with SmartConnect + RAMA, all see 16 GB
+source ${src_dir}/mem_ctrl/au55c/vivado_ip/hbm_multichannel.tcl
+make_wrapper -files [get_files ${top_build_dir}/open_nic_shell.srcs/sources_1/bd/hbm_interface/hbm_interface.bd] -top
+add_files -norecurse ${top_build_dir}/open_nic_shell.gen/sources_1/bd/hbm_interface/hdl/hbm_interface_wrapper.v
 
 read_verilog -sv [glob -nocomplain -directory "${src_dir}/mem_ctrl/au55c" "*.{v,vh,sv,svh}"];
 

@@ -12,11 +12,13 @@ _prog_start:
 // initalize trap handler
   la      t0, handle_trap
   csrrw   zero, mtvec, t0
+#ifndef VEX
 // initialize fpu: set mstatus.FS without touching the other fields (on
 // Snitch FS is hardwired to Dirty when the FPU is present, so this is a no-op
-// there; kept for cores where FS gates the FPU)
+// there; kept for cores where FS gates the FPU). VexRiscv has no fpu.
   li t0, 1 << 13
   csrs mstatus, t0
+#endif
 // initialize stack pointer at the end of the DRAM window
   li sp, STACK_TOP
   call main

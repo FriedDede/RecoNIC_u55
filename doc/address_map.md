@@ -12,7 +12,7 @@ below it. Keep this page in sync when those files change.
   ├─ BAR0  256 KB  QDMA DMA registers          ├─ 0x0000_0000  boot ROM
   │                                            ├─ 0x0200_0000  CLINT
   ├─ BAR2  8 MB    AXI-Lite registers          ├─ 0x1000_0000  desc_mem ◄──┐
-  │    └─ 0x403000 desc_mem ───────────────────┼───────────────────────────┘
+  │    └─ 0x410000 desc_mem ───────────────────┼───────────────────────────┘
   │                                            │
   └─ QDMA MM (/dev/reconic-mm) ──► device ◄────┴─ 0x8000_0000  device memory
          offset = device address    memory         (first 2 GB)
@@ -63,7 +63,11 @@ Source: [system_config_axi_crossbar.tcl](../hw/open-nic-shell/src/system_config/
 | --- | --- | --- | --- |
 | `0x400000` | 8 KB | P4 parser table control (not used) | |
 | `0x402000` | 4 KB | Statistics and configuration registers | `RN_SCR_*` |
-| `0x403000` | 4 KB | Compute logic: desc_mem, holds the control command | `RN_CLR_*`, `ctl_cmd.h` |
+| `0x410000` + i·4 KB | 4 KB each | Compute logic lane i (`dpa_pkg::N_LANES`, up to 16): desc_mem, holds the control command | `RN_CLR_*`, `ctl_cmd.h` |
+
+The compute logic space is the 64 KB window `0x410000`-`0x41FFFF`.
+`dpa_wrapper` picks the lane from offset bits `[31:12]`; lanes past
+`N_LANES` answer DECERR.
 
 `RN_PC_BASE_ADDRESS` is `0x400000` in [sw/lib/reconic_reg.h](../sw/lib/reconic_reg.h)
 and [examples/systolic_mm/rn_register.h](../examples/systolic_mm/rn_register.h).
@@ -85,7 +89,7 @@ One Snitch core in one cluster (`CORE_NUMBER = 1`, `CLUSTER_NUMBER = 1` in
 | --- | --- | --- | --- |
 | `0x0000_0000` | 64 KB | Boot ROM (firmware, `bootrom.sv`) | not visible |
 | `0x0200_0000` | 48 KB | CLINT (timer, software interrupts) | not visible |
-| `0x1000_0000` | 256 MB window, 4 KB decoded | desc_mem | BAR2 `0x403000` |
+| `0x1000_0000` | 256 MB window, 4 KB decoded | desc_mem | BAR2 `0x410000` + lane·4 KB |
 | `0x8000_0000` | 2 GB | Device memory `0x0`-`0x7FFF_FFFF` | `/dev/reconic-mm` offset = RISC-V address − `0x8000_0000` |
 
 - The compute logic wrapper keeps the low 31 bits of device memory accesses,

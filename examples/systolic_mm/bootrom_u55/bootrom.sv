@@ -1,12 +1,6 @@
-/* Copyright 2018 ETH Zurich and University of Bologna.
- * Copyright and related rights are licensed under the Solderpad Hardware
- * License, Version 0.51 (the "License"); you may not use this file except in
- * compliance with the License.  You may obtain a copy of the License at
- * http://solderpad.org/licenses/SHL-0.51. Unless required by applicable law
- * or agreed to in writing, software, hardware and materials distributed under
- * this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
- * CONDITIONS OF ANY KIND, either express or implied. See the License for the
- * specific language governing permissions and limitations under the License.
+/* 
+ * Copyright (C) 2026, Politecnico di Milano. All rights reserved.
+ * SPDX-License-Identifier: MIT                                   
  *
  * File: $filename.v
  *
@@ -14,7 +8,7 @@
  */
 
 // Auto-generated code
-// 09/10/2026 17:56:54
+// 01/12/2026 12:35:21
 module bootrom (
    input  logic         clk_i,
    input  logic         req_i,
@@ -22,7 +16,7 @@ module bootrom (
    output logic [63:0]  rdata_o,
    output logic         rvalid_o
 );
-    localparam int RomSize = 140;
+    localparam int RomSize = 142;
 
     const logic [RomSize-1:0][63:0] mem = {
         64'h00000000_f41ff06f,
@@ -31,29 +25,30 @@ module bootrom (
         64'h00d888b3_00130313,
         64'hfd9ff06f_00000e13,
         64'h00000e93_00050f13,
-        64'h01860633_00259613,
+        64'h01960633_00259613,
         64'h00b68e63_00478793,
         64'h00158593_01c7a023,
         64'hffd712e3_01fe0e33,
-        64'h01960633_03af8fb3,
+        64'h01a60633_03bf8fb3,
         64'h004f0f13_001e8e93,
-        64'h00062d03_000f2f83,
+        64'h00062d83_000f2f83,
         64'h0300006f_00000593,
-        64'h01550533_016787b3,
+        64'h01650533_017787b3,
         64'h00281513_00289793,
-        64'h066b8a63_00000313,
-        64'h00000893_00269c93,
+        64'h066c0a63_00000313,
+        64'h00000893_00269d13,
         64'h01075713_01071713,
-        64'h0106d693_01075b93,
+        64'h0106d693_01075c13,
         64'h00000813_0009a683,
-        64'h00092703_0004ab03,
-        64'h00042c03_0003aa83,
-        64'hfe078ae3_0107d793,
+        64'h00092703_0004ab83,
+        64'h00042c83_0003ab03,
+        64'hff579ae3_0107d793,
         64'h01079793_0002a783,
         64'h00010a37_01498993,
         64'h01090913_00c48493,
         64'h00840413_00438393,
-        64'h01828293_01a12223,
+        64'h00100a93_01828293,
+        64'h01b12023_01a12223,
         64'h01912423_01812623,
         64'h01712823_01612a23,
         64'h01512c23_01412e23,
@@ -91,9 +86,9 @@ module bootrom (
         64'h00000000_00000000,
         64'h00000000_00000000,
         64'h00000000_00000000,
-        64'h0000006f_0ec000ef,
-        64'hff000113_3002a073,
-        64'h000022b7_30529073,
+        64'h00000000_00000000,
+        64'h0000006f_0f4000ef,
+        64'hff000113_30529073,
         64'h10028293_00000297
     };
 

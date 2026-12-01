@@ -2,11 +2,17 @@ CROSSCOMPILE ?= riscv64-unknown-elf-
 CC 			= ${CROSSCOMPILE}gcc
 PYTHON		=python3
 
-# snitch
- CFLAGS	 = -Os -ggdb -march=rv32g -mabi=ilp32d -Wall -ffreestanding -fno-builtin
+# compute engine core the bootrom runs on (same flags as hw/riscv-cores/bootrom_u55):
+#   vex (default, VexRiscv: rv32im, no fpu, no atomics, no compressed) or snitch (rv32g)
+CORE ?= vex
 
-# ariane
-# CFLAGS 		= -Os -ggdb -march=rv64gc -mabi=lp64d -Wall
+ifeq ($(CORE),vex)
+ CFLAGS	 = -Os -ggdb -march=rv32im_zicsr -mabi=ilp32 -Wall -ffreestanding -fno-builtin -DVEX
+else ifeq ($(CORE),snitch)
+ CFLAGS	 = -Os -ggdb -march=rv32g -mabi=ilp32d -Wall -ffreestanding -fno-builtin
+else
+ $(error unknown CORE=$(CORE), expected vex or snitch)
+endif
 
 CCASFLAGS 	= -mcmodel=medany -mexplicit-relocs
 LDFLAGS 	= -nostdlib -nostartfiles

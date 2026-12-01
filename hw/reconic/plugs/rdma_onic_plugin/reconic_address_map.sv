@@ -15,7 +15,9 @@
 // ----------------------------------------------------------
 //   0x2000   |  0x2FFF   |  RecoNIC Shell Registers
 // ----------------------------------------------------------
-//   0x3000   |  0x3FFF   |  Compute Logic Registers
+//   0x10000  |  0x1FFFF  |  Compute Logic (DPA lanes, up to 16)
+//            |           |    lane i: 0x10000 + i*0x1000, 4 KB each
+//            |           |    (unused lanes -> DECERR)
 // ----------------------------------------------------------
 `timescale 1ns/1ps
 
@@ -103,7 +105,7 @@ module reconic_address_map (
 
   localparam C_CTRL_BASE_ADDR    = 32'h0;
   localparam C_RN_REG_BASE_ADDR  = 32'h2000;
-  localparam C_CL_REG_BASE_ADDR  = 32'h3000;
+  localparam C_CL_REG_BASE_ADDR  = 32'h10000;
 
   wire                  [31:0] axil_reg_awaddr;
   wire                  [31:0] axil_reg_araddr;

@@ -14,11 +14,11 @@
  * system_config_axi_crossbar.tcl (M10): 0x400000 - 0x4FFFFF
  *   -- sdnet table control (not used):  0x400000 - 0x401FFF
  *   -- statistics and configuration:    0x402000 - 0x402FFF
- *   -- compute logic (ctl_cmd.h):       0x403000 - 0x403FFF
+ *   -- compute logic (ctl_cmd.h):       0x410000 - 0x41FFFF
  */
 #define RN_PC_BASE_ADDRESS 0x400000
 #define RN_SCR_OFFSET      0x2000
-#define RN_CLR_OFFSET      0x3000
+#define RN_CLR_OFFSET      0x10000
 
 // PCIe bar2 and bar4 map size: 8MB and 256MB, respectively. BAR2 must be
 // 8MB to reach the box windows at 0x400000 and above.
@@ -35,7 +35,7 @@
 #define RN_SCR_TRRMLR_REG             RN_PC_BASE_ADDRESS + RN_SCR_OFFSET + 0x14
 #define RN_SCR_TEMPLATE_REG           RN_PC_BASE_ADDRESS + RN_SCR_OFFSET + 0x200
 
-/* Compute Logic register (clr) space - 0x3000 - 0x3FFF */
+/* Compute Logic register (clr) space - 0x10000 - 0x1FFFF, lane i at + i*0x1000 */
 #define RN_CLR_CTL_CMD                RN_PC_BASE_ADDRESS + RN_CLR_OFFSET + 0x0
 #define RN_CLR_KER_STS                RN_PC_BASE_ADDRESS + RN_CLR_OFFSET + 0x4
 #define RN_CLR_JOB_SUBMITTED          RN_PC_BASE_ADDRESS + RN_CLR_OFFSET + 0x8

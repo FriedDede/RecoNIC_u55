@@ -1961,6 +1961,40 @@ assign axi_qdma_mm_rready   = 0;
 assign axi_qdma_mm_arlock   = 0;
 assign axi_qdma_mm_arqos    = 0;
 
+// QDMA H2C non-RoCE stimulus, checked on CMAC TX after the merge with RoCE TX
+// in the RDMA core. Started on the first CMAC TX beat (first RoCE frame out),
+// so that H2C and RoCE TX contend at the merge in the RDMA core.
+logic cmac_tx_started;
+always_ff @(posedge axis_clk) begin
+  if (!axis_rstn)            cmac_tx_started <= 1'b0;
+  else if (m_axis_cmac_tx_tvalid) cmac_tx_started <= 1'b1;
+end
+
+rn_tb_h2c #(
+  .START_DELAY (0),
+  .GAP_CYCLES  (2)
+) h2c_stim (
+  .start                 (cmac_tx_started),
+
+  .m_axis_h2c_tvalid     (s_axis_qdma_h2c_tvalid),
+  .m_axis_h2c_tdata      (s_axis_qdma_h2c_tdata),
+  .m_axis_h2c_tkeep      (s_axis_qdma_h2c_tkeep),
+  .m_axis_h2c_tlast      (s_axis_qdma_h2c_tlast),
+  .m_axis_h2c_tuser_size (s_axis_qdma_h2c_tuser_size),
+  .m_axis_h2c_tready     (s_axis_qdma_h2c_tready),
+
+  .s_axis_cmac_tx_tvalid (m_axis_cmac_tx_tvalid),
+  .s_axis_cmac_tx_tdata  (m_axis_cmac_tx_tdata),
+  .s_axis_cmac_tx_tkeep  (m_axis_cmac_tx_tkeep),
+  .s_axis_cmac_tx_tlast  (m_axis_cmac_tx_tlast),
+  .s_axis_cmac_tx_tready (m_axis_cmac_tx_tready),
+
+  .h2c_all_checked       (),
+
+  .axis_clk              (axis_clk),
+  .axis_rstn             (axis_rstn)
+);
+
 // For analysis
 always_comb begin
   if (m_axis_cmac_tx_tvalid && m_axis_cmac_tx_tready) begin

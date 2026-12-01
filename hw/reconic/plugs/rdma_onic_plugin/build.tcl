@@ -6,10 +6,12 @@ set shell_dir [file normalize ../..]
 
 add_files ${shell_dir}/packet_classification/packet_filter.sv
 add_files ${shell_dir}/packet_classification/packet_classification.sv
+add_files ${shell_dir}/rmt_menshen/menshen_wrapper.sv
 add_files ${shell_dir}/top/reconic.sv
 add_files ${shell_dir}/utilities/rn_reg_control.sv
 add_files ${shell_dir}/compute/lookside/control_command_processor.sv
-add_files ${shell_dir}/compute/lookside/compute_logic_wrapper.sv
+add_files ${shell_dir}/compute/dpa/dpa_lane.sv
+add_files ${shell_dir}/compute/dpa/dpa_wrapper.sv
 add_files -norecurse [glob ${shell_dir}/compute/lookside/interface/*.v]
 add_files -norecurse [glob ${shell_dir}/compute/lookside/kernel/*.v]
 

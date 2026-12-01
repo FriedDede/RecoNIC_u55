@@ -3045,11 +3045,11 @@ rdma_subsystem_wrapper remote_peer_rdma_inst (
   .s_axil_bready    (axil_rdma2_bready),
 
   // Issue RDMA acknowledge packets back to the RDMA-1
-  .m_rdma2cmac_axis_tdata  (rp_rdma2lp_rdma_axis_tdata),
-  .m_rdma2cmac_axis_tkeep  (rp_rdma2lp_rdma_axis_tkeep),
-  .m_rdma2cmac_axis_tvalid (rp_rdma2lp_rdma_axis_tvalid),
-  .m_rdma2cmac_axis_tlast  (rp_rdma2lp_rdma_axis_tlast),
-  .m_rdma2cmac_axis_tready (rp_rdma2lp_rdma_axis_tready),
+  .m_axis_merged_tx_tdata  (rp_rdma2lp_rdma_axis_tdata),
+  .m_axis_merged_tx_tkeep  (rp_rdma2lp_rdma_axis_tkeep),
+  .m_axis_merged_tx_tvalid (rp_rdma2lp_rdma_axis_tvalid),
+  .m_axis_merged_tx_tlast  (rp_rdma2lp_rdma_axis_tlast),
+  .m_axis_merged_tx_tready (rp_rdma2lp_rdma_axis_tready),
 
   // Do not receive any non-roce packets
   .s_qdma2rdma_non_roce_axis_tdata    (512'd0),

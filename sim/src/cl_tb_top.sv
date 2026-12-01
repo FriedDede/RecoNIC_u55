@@ -186,6 +186,60 @@ logic           axi_compute_logic_arlock;
 logic   [3 : 0] axi_compute_logic_arqos;
 
 
+// DPA lanes -> device memory: the plugin exports one AXI_BUS per lane (64-bit address, lane
+// window in bits 34:31). Lane 0 drives the compute_logic port of the device memory crossbar.
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (64),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (cache_ss_pkg::IdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) m_axi_dram [dpa_pkg::N_LANES-1:0] ();
+
+initial begin
+  assert (dpa_pkg::N_LANES == 1)
+    else $fatal(1, "cl_tb_top: only lane 0 reaches device memory, N_LANES=%0d", dpa_pkg::N_LANES);
+end
+
+assign axi_compute_logic_awid    = 5'(m_axi_dram[0].aw_id);
+assign axi_compute_logic_awaddr  = m_axi_dram[0].aw_addr;
+assign axi_compute_logic_awqos   = m_axi_dram[0].aw_qos;
+assign axi_compute_logic_awlen   = m_axi_dram[0].aw_len;
+assign axi_compute_logic_awsize  = m_axi_dram[0].aw_size;
+assign axi_compute_logic_awburst = m_axi_dram[0].aw_burst;
+assign axi_compute_logic_awcache = m_axi_dram[0].aw_cache;
+assign axi_compute_logic_awprot  = m_axi_dram[0].aw_prot;
+assign axi_compute_logic_awlock  = m_axi_dram[0].aw_lock;
+assign axi_compute_logic_awvalid = m_axi_dram[0].aw_valid;
+assign m_axi_dram[0].aw_ready    = axi_compute_logic_awready;
+assign axi_compute_logic_wdata   = m_axi_dram[0].w_data;
+assign axi_compute_logic_wstrb   = m_axi_dram[0].w_strb;
+assign axi_compute_logic_wlast   = m_axi_dram[0].w_last;
+assign axi_compute_logic_wvalid  = m_axi_dram[0].w_valid;
+assign m_axi_dram[0].w_ready     = axi_compute_logic_wready;
+assign m_axi_dram[0].b_id        = axi_compute_logic_bid[cache_ss_pkg::IdWidth-1:0];
+assign m_axi_dram[0].b_resp      = axi_compute_logic_bresp;
+assign m_axi_dram[0].b_user      = '0;
+assign m_axi_dram[0].b_valid     = axi_compute_logic_bvalid;
+assign axi_compute_logic_bready  = m_axi_dram[0].b_ready;
+assign axi_compute_logic_arid    = 5'(m_axi_dram[0].ar_id);
+assign axi_compute_logic_araddr  = m_axi_dram[0].ar_addr;
+assign axi_compute_logic_arqos   = m_axi_dram[0].ar_qos;
+assign axi_compute_logic_arlen   = m_axi_dram[0].ar_len;
+assign axi_compute_logic_arsize  = m_axi_dram[0].ar_size;
+assign axi_compute_logic_arburst = m_axi_dram[0].ar_burst;
+assign axi_compute_logic_arcache = m_axi_dram[0].ar_cache;
+assign axi_compute_logic_arprot  = m_axi_dram[0].ar_prot;
+assign axi_compute_logic_arlock  = m_axi_dram[0].ar_lock;
+assign axi_compute_logic_arvalid = m_axi_dram[0].ar_valid;
+assign m_axi_dram[0].ar_ready    = axi_compute_logic_arready;
+assign m_axi_dram[0].r_id        = axi_compute_logic_rid[cache_ss_pkg::IdWidth-1:0];
+assign m_axi_dram[0].r_data      = axi_compute_logic_rdata;
+assign m_axi_dram[0].r_resp      = axi_compute_logic_rresp;
+assign m_axi_dram[0].r_last      = axi_compute_logic_rlast;
+assign m_axi_dram[0].r_user      = '0;
+assign m_axi_dram[0].r_valid     = axi_compute_logic_rvalid;
+assign axi_compute_logic_rready  = m_axi_dram[0].r_ready;
+
 // Singals used to indicate completion of memory initialization
 logic init_dev_mem_done;
 
@@ -207,7 +261,7 @@ logic dev_axi_read_passed;
 // examples/systolic_mm/ctl_cmd.h. Each command ends with its status word
 // (h2c_work_start); the compute engine firmware runs the job and sets
 // c2h_work_finished, which is polled before the next command is issued
-localparam logic [31:0] CTL_CMD_STATUS_ADDR = 32'h3018;
+localparam logic [31:0] CTL_CMD_STATUS_ADDR = 32'h10018; // CL window 0x10000 (lane 0) + status word
 localparam CTL_CMD_POLL_INTERVAL = 100;   // axil_clk cycles between status reads
 localparam CTL_CMD_POLL_LIMIT    = 10000; // status reads before giving up
 
@@ -333,20 +387,6 @@ rdma_onic_plugin dut (
   .m_axis_qdma_c2h_tuser_size                (),
   .m_axis_qdma_c2h_tready                    (1'b1),
 
-  // Get packets from QDMA TX path
-  .s_axis_qdma_h2c_tvalid                    (0),
-  .s_axis_qdma_h2c_tdata                     (0),
-  .s_axis_qdma_h2c_tkeep                     (0),
-  .s_axis_qdma_h2c_tlast                     (0),
-  .s_axis_qdma_h2c_tuser_size                (0),
-  .s_axis_qdma_h2c_tready                    (),
-
-  .m_axis_user2rdma_from_qdma_tx_tvalid      (),
-  .m_axis_user2rdma_from_qdma_tx_tdata       (),
-  .m_axis_user2rdma_from_qdma_tx_tkeep       (),
-  .m_axis_user2rdma_from_qdma_tx_tlast       (),
-  .m_axis_user2rdma_from_qdma_tx_tready      (1'b1),
-
   // Send packets to CMAC TX path
   .m_axis_cmac_tx_tvalid                     (),
   .m_axis_cmac_tx_tdata                      (),
@@ -355,49 +395,13 @@ rdma_onic_plugin dut (
   .m_axis_cmac_tx_tuser_size                 (),
   .m_axis_cmac_tx_tready                     (1'b1),
 
-  .s_axis_rdma2user_to_cmac_tx_tvalid        (0),
-  .s_axis_rdma2user_to_cmac_tx_tdata         (0),
-  .s_axis_rdma2user_to_cmac_tx_tkeep         (0),
-  .s_axis_rdma2user_to_cmac_tx_tlast         (0),
-  .s_axis_rdma2user_to_cmac_tx_tready        (),
+  .s_axis_merged_tx_tvalid                   (0),
+  .s_axis_merged_tx_tdata                    (0),
+  .s_axis_merged_tx_tkeep                    (0),
+  .s_axis_merged_tx_tlast                    (0),
+  .s_axis_merged_tx_tready                   (),
 
-  .m_axi_compute_logic_awid                  (axi_compute_logic_awid),
-  .m_axi_compute_logic_awaddr                (axi_compute_logic_awaddr),
-  .m_axi_compute_logic_awqos                 (axi_compute_logic_awqos),
-  .m_axi_compute_logic_awlen                 (axi_compute_logic_awlen),
-  .m_axi_compute_logic_awsize                (axi_compute_logic_awsize),
-  .m_axi_compute_logic_awburst               (axi_compute_logic_awburst),
-  .m_axi_compute_logic_awcache               (axi_compute_logic_awcache),
-  .m_axi_compute_logic_awprot                (axi_compute_logic_awprot),
-  .m_axi_compute_logic_awvalid               (axi_compute_logic_awvalid),
-  .m_axi_compute_logic_awready               (axi_compute_logic_awready),
-  .m_axi_compute_logic_wdata                 (axi_compute_logic_wdata),
-  .m_axi_compute_logic_wstrb                 (axi_compute_logic_wstrb),
-  .m_axi_compute_logic_wlast                 (axi_compute_logic_wlast),
-  .m_axi_compute_logic_wvalid                (axi_compute_logic_wvalid),
-  .m_axi_compute_logic_wready                (axi_compute_logic_wready),
-  .m_axi_compute_logic_awlock                (axi_compute_logic_awlock),
-  .m_axi_compute_logic_bid                   (axi_compute_logic_bid),
-  .m_axi_compute_logic_bresp                 (axi_compute_logic_bresp),
-  .m_axi_compute_logic_bvalid                (axi_compute_logic_bvalid),
-  .m_axi_compute_logic_bready                (axi_compute_logic_bready),
-  .m_axi_compute_logic_arid                  (axi_compute_logic_arid),
-  .m_axi_compute_logic_araddr                (axi_compute_logic_araddr),
-  .m_axi_compute_logic_arlen                 (axi_compute_logic_arlen),
-  .m_axi_compute_logic_arsize                (axi_compute_logic_arsize),
-  .m_axi_compute_logic_arburst               (axi_compute_logic_arburst),
-  .m_axi_compute_logic_arcache               (axi_compute_logic_arcache),
-  .m_axi_compute_logic_arprot                (axi_compute_logic_arprot),
-  .m_axi_compute_logic_arvalid               (axi_compute_logic_arvalid),
-  .m_axi_compute_logic_arready               (axi_compute_logic_arready),
-  .m_axi_compute_logic_rid                   (axi_compute_logic_rid),
-  .m_axi_compute_logic_rdata                 (axi_compute_logic_rdata),
-  .m_axi_compute_logic_rresp                 (axi_compute_logic_rresp),
-  .m_axi_compute_logic_rlast                 (axi_compute_logic_rlast),
-  .m_axi_compute_logic_rvalid                (axi_compute_logic_rvalid),
-  .m_axi_compute_logic_rready                (axi_compute_logic_rready),
-  .m_axi_compute_logic_arlock                (axi_compute_logic_arlock),
-  .m_axi_compute_logic_arqos                 (axi_compute_logic_arqos),
+  .m_axi_dram                                (m_axi_dram),
 
   .axil_aclk  (axil_clk),
   .axil_rstn  (axil_rstn),

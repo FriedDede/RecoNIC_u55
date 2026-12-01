@@ -151,7 +151,7 @@ class pktGenClass:
     # the compute engine address space: device memory starts at CE_DRAM_BASE.
     # The status word comes last: it sets h2c_work_start, and the testbench
     # waits for c2h_work_finished before issuing the next command
-    ctl_cmd_baseaddr = 0x3000
+    ctl_cmd_baseaddr = 0x10000  # CL window, lane 0
     ce_dram_base = 0x80000000
     size_ctl_cmd = 6
     work_id = 10

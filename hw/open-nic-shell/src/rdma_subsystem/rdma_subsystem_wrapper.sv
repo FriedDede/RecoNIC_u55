@@ -49,11 +49,11 @@ module rdma_subsystem_wrapper #(
   (* mark_debug = "true" *) input         s_axil_bready,
 
   // RDMA TX interface (including roce and non-roce packets) to CMAC TX path
-  output [C_AXIS_DATA_WIDTH-1:0] m_rdma2cmac_axis_tdata,
-  output [C_AXIS_KEEP_WIDTH-1:0] m_rdma2cmac_axis_tkeep,
-  output                         m_rdma2cmac_axis_tvalid,
-  output                         m_rdma2cmac_axis_tlast,
-  input                          m_rdma2cmac_axis_tready,
+  output [C_AXIS_DATA_WIDTH-1:0] m_axis_merged_tx_tdata,
+  output [C_AXIS_KEEP_WIDTH-1:0] m_axis_merged_tx_tkeep,
+  output                         m_axis_merged_tx_tvalid,
+  output                         m_axis_merged_tx_tlast,
+  input                          m_axis_merged_tx_tready,
 
   // Non-RDMA packets from QDMA TX bypassing RDMA TX
   input  [C_AXIS_DATA_WIDTH-1:0] s_qdma2rdma_non_roce_axis_tdata,
@@ -392,11 +392,11 @@ rdma_subsystem #(
   .s_axil_bready     (s_axil_bready),
 
   // RDMA TX interface (including roce and non-roce packets) to CMAC TX path
-  .m_rdma2cmac_axis_tdata  (m_rdma2cmac_axis_tdata),
-  .m_rdma2cmac_axis_tkeep  (m_rdma2cmac_axis_tkeep),
-  .m_rdma2cmac_axis_tvalid (m_rdma2cmac_axis_tvalid),
-  .m_rdma2cmac_axis_tlast  (m_rdma2cmac_axis_tlast),
-  .m_rdma2cmac_axis_tready (m_rdma2cmac_axis_tready),
+  .m_axis_merged_tx_tdata  (m_axis_merged_tx_tdata),
+  .m_axis_merged_tx_tkeep  (m_axis_merged_tx_tkeep),
+  .m_axis_merged_tx_tvalid (m_axis_merged_tx_tvalid),
+  .m_axis_merged_tx_tlast  (m_axis_merged_tx_tlast),
+  .m_axis_merged_tx_tready (m_axis_merged_tx_tready),
 
   // Non-RDMA packets from QDMA TX bypassing RDMA TX
   .s_qdma2rdma_non_roce_axis_tdata  (s_qdma2rdma_non_roce_axis_tdata),

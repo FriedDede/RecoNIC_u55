@@ -17,7 +17,7 @@
 #      dpa/compute_engine_mini.sv     riscv-mini compute engine (-core mini)
 #      dpa/compute_engine_snitch.sv   snitch compute engine     (-core snitch)
 #      cache_subsystem/               dram cache in front of the compute engine
-#    Only the files reachable from the roots (default: compute_logic_wrapper.sv)
+#    Only the files reachable from the roots (default: dpa/dpa_wrapper.sv, dpa/dpa_lane.sv)
 #    are listed, in dependency order (definitions before users): the module
 #    resolver is the one of hw/riscv-cores/tcl_scripts/filelists/gen_filelist.py.
 #    The roots themselves are not listed, the caller compiles them.
@@ -54,7 +54,8 @@ CE_TOP = {
   'mini':   os.path.join(compute_dir, 'dpa/compute_engine_mini.sv'),
   'snitch': os.path.join(compute_dir, 'dpa/compute_engine_snitch.sv'),
 }
-DEFAULT_ROOTS = [os.path.join(compute_dir, 'lookside/compute_logic_wrapper.sv')]
+DEFAULT_ROOTS = [os.path.join(compute_dir, 'dpa/dpa_wrapper.sv'),
+                 os.path.join(compute_dir, 'dpa/dpa_lane.sv')]
 
 
 def reconic_sources():
@@ -137,7 +138,7 @@ def main():
   ap.add_argument('-vex-rtl', default='',
                   help='VexRiscvU55.v, generated from SpinalHDL (-core vex only)')
   ap.add_argument('-root', action='append', default=[],
-                  help='file instantiating the compute engine (default: compute_logic_wrapper.sv)')
+                  help='file instantiating the compute engine (default: dpa/dpa_wrapper.sv, dpa/dpa_lane.sv)')
   ap.add_argument('-o', default='.', help='output directory')
   args = ap.parse_args()
 

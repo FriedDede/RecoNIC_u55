@@ -450,18 +450,11 @@ module open_nic_shell #(
   logic     [NUM_CMAC_PORT-1:0] axis_cmac_rx_tuser_err;
 
   // RDMA TX interface (including roce and non-roce packets) to CMAC TX path
-  logic [511:0] rdma2cmac_axis_tdata;
-  logic  [63:0] rdma2cmac_axis_tkeep;
-  logic         rdma2cmac_axis_tvalid;
-  logic         rdma2cmac_axis_tlast;
-  logic         rdma2cmac_axis_tready;
-
-  // Non-RDMA packets from QDMA TX bypassing RDMA TX
-  logic [511:0] qdma2rdma_non_roce_axis_tdata;
-  logic  [63:0] qdma2rdma_non_roce_axis_tkeep;
-  logic         qdma2rdma_non_roce_axis_tvalid;
-  logic         qdma2rdma_non_roce_axis_tlast;
-  logic         qdma2rdma_non_roce_axis_tready;
+  logic [511:0] rdma_merged_tx_axis_tdata;
+  logic  [63:0] rdma_merged_tx_axis_tkeep;
+  logic         rdma_merged_tx_axis_tvalid;
+  logic         rdma_merged_tx_axis_tlast;
+  logic         rdma_merged_tx_axis_tready;
 
   // RDMA RX interface from CMAC RX, no rx backpressure
   logic [511:0] cmac2rdma_roce_axis_tdata;
@@ -581,86 +574,6 @@ module open_nic_shell #(
   logic           axi_rdma_rsp_payload_rready;
   logic           axi_rdma_rsp_payload_arlock;
   logic   [3 : 0] axi_rdma_rsp_payload_arqos;
-
-  // RDMA AXI MM interface used to store payload from RDMA Read response operation
-  logic   [4 : 0] axi_compute_logic_awid;
-  logic  [63 : 0] axi_compute_logic_awaddr;
-  logic   [3 : 0] axi_compute_logic_awqos;
-  logic   [7 : 0] axi_compute_logic_awlen;
-  logic   [2 : 0] axi_compute_logic_awsize;
-  logic   [1 : 0] axi_compute_logic_awburst;
-  logic   [3 : 0] axi_compute_logic_awcache;
-  logic   [2 : 0] axi_compute_logic_awprot;
-  logic           axi_compute_logic_awvalid;
-  logic           axi_compute_logic_awready;
-  logic [511 : 0] axi_compute_logic_wdata;
-  logic  [63 : 0] axi_compute_logic_wstrb;
-  logic           axi_compute_logic_wlast;
-  logic           axi_compute_logic_wvalid;
-  logic           axi_compute_logic_wready;
-  logic           axi_compute_logic_awlock;
-  logic   [4 : 0] axi_compute_logic_bid;
-  logic   [1 : 0] axi_compute_logic_bresp;
-  logic           axi_compute_logic_bvalid;
-  logic           axi_compute_logic_bready;
-  logic   [4 : 0] axi_compute_logic_arid;
-  logic  [63 : 0] axi_compute_logic_araddr;
-  logic   [7 : 0] axi_compute_logic_arlen;
-  logic   [2 : 0] axi_compute_logic_arsize;
-  logic   [1 : 0] axi_compute_logic_arburst;
-  logic   [3 : 0] axi_compute_logic_arcache;
-  logic   [2 : 0] axi_compute_logic_arprot;
-  logic           axi_compute_logic_arvalid;
-  logic           axi_compute_logic_arready;
-  logic   [4 : 0] axi_compute_logic_rid;
-  logic [511 : 0] axi_compute_logic_rdata;
-  logic   [1 : 0] axi_compute_logic_rresp;
-  logic           axi_compute_logic_rlast;
-  logic           axi_compute_logic_rvalid;
-  logic           axi_compute_logic_rready;
-  logic           axi_compute_logic_arlock;
-  logic   [3 : 0] axi_compute_logic_arqos;
-
-  // AXI MM interface used to access the device memory
-  logic   [4 : 0] axi_dev_mem_awid;
-  logic  [63 : 0] axi_dev_mem_awaddr;
-  logic   [7 : 0] axi_dev_mem_awlen;
-  logic   [2 : 0] axi_dev_mem_awsize;
-  logic   [1 : 0] axi_dev_mem_awburst;
-  logic           axi_dev_mem_awlock;
-  logic   [3 : 0] axi_dev_mem_awqos;
-  logic   [3 : 0] axi_dev_mem_awregion;
-  logic   [3 : 0] axi_dev_mem_awcache;
-  logic   [2 : 0] axi_dev_mem_awprot;
-  logic           axi_dev_mem_awvalid;
-  logic           axi_dev_mem_awready;
-  logic [511 : 0] axi_dev_mem_wdata;
-  logic  [63 : 0] axi_dev_mem_wstrb;
-  logic           axi_dev_mem_wlast;
-  logic           axi_dev_mem_wvalid;
-  logic           axi_dev_mem_wready;
-  logic   [4 : 0] axi_dev_mem_bid;
-  logic   [1 : 0] axi_dev_mem_bresp;
-  logic           axi_dev_mem_bvalid;
-  logic           axi_dev_mem_bready;
-  logic   [4 : 0] axi_dev_mem_arid;
-  logic  [63 : 0] axi_dev_mem_araddr;
-  logic   [7 : 0] axi_dev_mem_arlen;
-  logic   [2 : 0] axi_dev_mem_arsize;
-  logic   [1 : 0] axi_dev_mem_arburst;
-  logic           axi_dev_mem_arlock;
-  logic   [3 : 0] axi_dev_mem_arqos;
-  logic   [3 : 0] axi_dev_mem_arregion;
-  logic   [3 : 0] axi_dev_mem_arcache;
-  logic   [2 : 0] axi_dev_mem_arprot;
-  logic           axi_dev_mem_arvalid;
-  logic           axi_dev_mem_arready;
-  logic   [4 : 0] axi_dev_mem_rid;
-  logic [511 : 0] axi_dev_mem_rdata;
-  logic   [1 : 0] axi_dev_mem_rresp;
-  logic           axi_dev_mem_rlast;
-  logic           axi_dev_mem_rvalid;
-  logic           axi_dev_mem_rready;
 
   // RDMA AXI MM interface used to get wqe from system memory
   logic           axi_rdma_get_wqe_awid;
@@ -864,52 +777,6 @@ module open_nic_shell #(
   logic           axi_from_sys_to_dev_crossbar_arlock;
   logic   [3 : 0] axi_from_sys_to_dev_crossbar_arqos;
 
-  wire   [63 : 0] axi_from_clk_converter_to_ddr4_awaddr;
-  wire    [7 : 0] axi_from_clk_converter_to_ddr4_awlen;
-  wire    [2 : 0] axi_from_clk_converter_to_ddr4_awsize;
-  wire    [1 : 0] axi_from_clk_converter_to_ddr4_awburst;
-  wire    [0 : 0] axi_from_clk_converter_to_ddr4_awlock;
-  wire    [3 : 0] axi_from_clk_converter_to_ddr4_awcache;
-  wire    [2 : 0] axi_from_clk_converter_to_ddr4_awprot;
-  wire    [3 : 0] axi_from_clk_converter_to_ddr4_awregion;
-  wire    [3 : 0] axi_from_clk_converter_to_ddr4_awqos;
-  wire            axi_from_clk_converter_to_ddr4_awvalid;
-  wire            axi_from_clk_converter_to_ddr4_awready;
-  wire  [511 : 0] axi_from_clk_converter_to_ddr4_wdata;
-  wire   [63 : 0] axi_from_clk_converter_to_ddr4_wstrb;
-  wire            axi_from_clk_converter_to_ddr4_wlast;
-  wire            axi_from_clk_converter_to_ddr4_wvalid;
-  wire            axi_from_clk_converter_to_ddr4_wready;
-  wire    [1 : 0] axi_from_clk_converter_to_ddr4_bresp;
-  wire            axi_from_clk_converter_to_ddr4_bvalid;
-  wire            axi_from_clk_converter_to_ddr4_bready;
-  wire   [63 : 0] axi_from_clk_converter_to_ddr4_araddr;
-  wire    [7 : 0] axi_from_clk_converter_to_ddr4_arlen;
-  wire    [2 : 0] axi_from_clk_converter_to_ddr4_arsize;
-  wire    [1 : 0] axi_from_clk_converter_to_ddr4_arburst;
-  wire    [0 : 0] axi_from_clk_converter_to_ddr4_arlock;
-  wire    [3 : 0] axi_from_clk_converter_to_ddr4_arcache;
-  wire    [2 : 0] axi_from_clk_converter_to_ddr4_arprot;
-  wire    [3 : 0] axi_from_clk_converter_to_ddr4_arregion;
-  wire    [3 : 0] axi_from_clk_converter_to_ddr4_arqos;
-  wire            axi_from_clk_converter_to_ddr4_arvalid;
-  wire            axi_from_clk_converter_to_ddr4_arready;
-  wire  [511 : 0] axi_from_clk_converter_to_ddr4_rdata;
-  wire    [1 : 0] axi_from_clk_converter_to_ddr4_rresp;
-  wire            axi_from_clk_converter_to_ddr4_rlast;
-  wire            axi_from_clk_converter_to_ddr4_rvalid;
-  wire            axi_from_clk_converter_to_ddr4_rready;
-  wire    [4 : 0] axi_from_clk_converter_to_ddr4_awid;
-  wire    [4 : 0] axi_from_clk_converter_to_ddr4_rid;
-  wire    [4 : 0] axi_from_clk_converter_to_ddr4_arid;
-  wire    [4 : 0] axi_from_clk_converter_to_ddr4_bid;
-
-  wire            c0_ddr4_ui_clk;
-  wire            c0_ddr4_ui_clk_sync_rst;
-
-  wire            c0_init_calib_complete;
-
-
   logic                  [31:0] shell_rstn;
   logic                  [31:0] shell_rst_done;
   logic                         qdma_rstn;
@@ -936,8 +803,15 @@ module open_nic_shell #(
   logic                         axis_aclk;
   logic     [NUM_CMAC_PORT-1:0] cmac_clk;
 
-  // Unused reset pairs must have their "reset_done" tied to 1
+  // DPA lanes -> HBM: one AXI4 bus per lane (64-bit address from dpa_lane i_dram_remap)
+  AXI_BUS #(
+    .AXI_ADDR_WIDTH (64),
+    .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+    .AXI_ID_WIDTH   (cache_ss_pkg::IdWidth),
+    .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+  ) axim_dpa_to_dram[dpa_pkg::N_LANES-1:0]();
 
+  // Unused reset pairs must have their "reset_done" tied to 1
   // First 4-bit for QDMA subsystem
   assign qdma_rstn           = shell_rstn[0];
   assign shell_rst_done[0]   = qdma_rst_done;
@@ -1528,18 +1402,18 @@ module open_nic_shell #(
     .s_axil_bready    (axil_rdma_bready),
 
     // RDMA TX interface (including roce and non-roce packets) to CMAC TX path
-    .m_rdma2cmac_axis_tdata  (rdma2cmac_axis_tdata),
-    .m_rdma2cmac_axis_tkeep  (rdma2cmac_axis_tkeep),
-    .m_rdma2cmac_axis_tvalid (rdma2cmac_axis_tvalid),
-    .m_rdma2cmac_axis_tlast  (rdma2cmac_axis_tlast),
-    .m_rdma2cmac_axis_tready (rdma2cmac_axis_tready),
+    .m_axis_merged_tx_tdata  (rdma_merged_tx_axis_tdata),
+    .m_axis_merged_tx_tkeep  (rdma_merged_tx_axis_tkeep),
+    .m_axis_merged_tx_tvalid (rdma_merged_tx_axis_tvalid),
+    .m_axis_merged_tx_tlast  (rdma_merged_tx_axis_tlast),
+    .m_axis_merged_tx_tready (rdma_merged_tx_axis_tready),
 
-    // Non-RDMA packets from QDMA TX bypassing RDMA TX
-    .s_qdma2rdma_non_roce_axis_tdata    (qdma2rdma_non_roce_axis_tdata),
-    .s_qdma2rdma_non_roce_axis_tkeep    (qdma2rdma_non_roce_axis_tkeep),
-    .s_qdma2rdma_non_roce_axis_tvalid   (qdma2rdma_non_roce_axis_tvalid),
-    .s_qdma2rdma_non_roce_axis_tlast    (qdma2rdma_non_roce_axis_tlast),
-    .s_qdma2rdma_non_roce_axis_tready   (qdma2rdma_non_roce_axis_tready),
+    // Non-RDMA packets straight from QDMA H2C (PF0), merged with RoCE TX in the core
+    .s_qdma2rdma_non_roce_axis_tdata    (axis_qdma_h2c_tdata[511:0]),
+    .s_qdma2rdma_non_roce_axis_tkeep    (axis_qdma_h2c_tkeep[63:0]),
+    .s_qdma2rdma_non_roce_axis_tvalid   (axis_qdma_h2c_tvalid[0]),
+    .s_qdma2rdma_non_roce_axis_tlast    (axis_qdma_h2c_tlast[0]),
+    .s_qdma2rdma_non_roce_axis_tready   (axis_qdma_h2c_tready[0]),
 
     // RDMA RX interface from CMAC RX, no rx backpressure
     .s_cmac2rdma_roce_axis_tdata        (cmac2rdma_roce_axis_tdata),
@@ -1821,171 +1695,12 @@ module open_nic_shell #(
 
     .mod_rstn     (rdma_rstn),
     .mod_rst_done (rdma_rst_done),
-    //.rdma_resetn_done (rdma_resetn_done),
+    .rdma_resetn_done (),
     .axil_clk     (axil_aclk),
     .axis_clk     (axis_aclk)
   );
 
-  axi_3to1_interconnect_to_dev_mem axi_interconnect_to_dev_mem_inst(
-    .s_axi_qdma_mm_awid                    ({1'd0,axi_qdma_mm_awid}),
-    .s_axi_qdma_mm_awaddr                  (axi_qdma_mm_awaddr),
-    .s_axi_qdma_mm_awqos                   (axi_qdma_mm_awqos),
-    .s_axi_qdma_mm_awlen                   (axi_qdma_mm_awlen),
-    .s_axi_qdma_mm_awsize                  (axi_qdma_mm_awsize),
-    .s_axi_qdma_mm_awburst                 (axi_qdma_mm_awburst),
-    .s_axi_qdma_mm_awcache                 (axi_qdma_mm_awcache),
-    .s_axi_qdma_mm_awprot                  (axi_qdma_mm_awprot),
-    .s_axi_qdma_mm_awvalid                 (axi_qdma_mm_awvalid),
-    .s_axi_qdma_mm_awready                 (axi_qdma_mm_awready),
-    .s_axi_qdma_mm_wdata                   (axi_qdma_mm_wdata),
-    .s_axi_qdma_mm_wstrb                   (axi_qdma_mm_wstrb),
-    .s_axi_qdma_mm_wlast                   (axi_qdma_mm_wlast),
-    .s_axi_qdma_mm_wvalid                  (axi_qdma_mm_wvalid),
-    .s_axi_qdma_mm_wready                  (axi_qdma_mm_wready),
-    .s_axi_qdma_mm_awlock                  (axi_qdma_mm_awlock),
-    .s_axi_qdma_mm_bid                     (axi_qdma_mm_bid),
-    .s_axi_qdma_mm_bresp                   (axi_qdma_mm_bresp),
-    .s_axi_qdma_mm_bvalid                  (axi_qdma_mm_bvalid),
-    .s_axi_qdma_mm_bready                  (axi_qdma_mm_bready),
-    .s_axi_qdma_mm_arid                    ({1'd0,axi_qdma_mm_arid}),
-    .s_axi_qdma_mm_araddr                  (axi_qdma_mm_araddr),
-    .s_axi_qdma_mm_arlen                   (axi_qdma_mm_arlen),
-    .s_axi_qdma_mm_arsize                  (axi_qdma_mm_arsize),
-    .s_axi_qdma_mm_arburst                 (axi_qdma_mm_arburst),
-    .s_axi_qdma_mm_arcache                 (axi_qdma_mm_arcache),
-    .s_axi_qdma_mm_arprot                  (axi_qdma_mm_arprot),
-    .s_axi_qdma_mm_arvalid                 (axi_qdma_mm_arvalid),
-    .s_axi_qdma_mm_arready                 (axi_qdma_mm_arready),
-    .s_axi_qdma_mm_rid                     (axi_qdma_mm_rid),
-    .s_axi_qdma_mm_rdata                   (axi_qdma_mm_rdata),
-    .s_axi_qdma_mm_rresp                   (axi_qdma_mm_rresp),
-    .s_axi_qdma_mm_rlast                   (axi_qdma_mm_rlast),
-    .s_axi_qdma_mm_rvalid                  (axi_qdma_mm_rvalid),
-    .s_axi_qdma_mm_rready                  (axi_qdma_mm_rready),
-    .s_axi_qdma_mm_arlock                  (axi_qdma_mm_arlock),
-    .s_axi_qdma_mm_arqos                   (axi_qdma_mm_arqos),
-
-    .s_axi_compute_logic_awid              (axi_compute_logic_awid),
-    .s_axi_compute_logic_awaddr            (axi_compute_logic_awaddr),
-    .s_axi_compute_logic_awqos             (axi_compute_logic_awqos),
-    .s_axi_compute_logic_awlen             (axi_compute_logic_awlen),
-    .s_axi_compute_logic_awsize            (axi_compute_logic_awsize),
-    .s_axi_compute_logic_awburst           (axi_compute_logic_awburst),
-    .s_axi_compute_logic_awcache           (axi_compute_logic_awcache),
-    .s_axi_compute_logic_awprot            (axi_compute_logic_awprot),
-    .s_axi_compute_logic_awvalid           (axi_compute_logic_awvalid),
-    .s_axi_compute_logic_awready           (axi_compute_logic_awready),
-    .s_axi_compute_logic_wdata             (axi_compute_logic_wdata),
-    .s_axi_compute_logic_wstrb             (axi_compute_logic_wstrb),
-    .s_axi_compute_logic_wlast             (axi_compute_logic_wlast),
-    .s_axi_compute_logic_wvalid            (axi_compute_logic_wvalid),
-    .s_axi_compute_logic_wready            (axi_compute_logic_wready),
-    .s_axi_compute_logic_awlock            (axi_compute_logic_awlock),
-    .s_axi_compute_logic_bid               (axi_compute_logic_bid),
-    .s_axi_compute_logic_bresp             (axi_compute_logic_bresp),
-    .s_axi_compute_logic_bvalid            (axi_compute_logic_bvalid),
-    .s_axi_compute_logic_bready            (axi_compute_logic_bready),
-    .s_axi_compute_logic_arid              (axi_compute_logic_arid),
-    .s_axi_compute_logic_araddr            (axi_compute_logic_araddr),
-    .s_axi_compute_logic_arlen             (axi_compute_logic_arlen),
-    .s_axi_compute_logic_arsize            (axi_compute_logic_arsize),
-    .s_axi_compute_logic_arburst           (axi_compute_logic_arburst),
-    .s_axi_compute_logic_arcache           (axi_compute_logic_arcache),
-    .s_axi_compute_logic_arprot            (axi_compute_logic_arprot),
-    .s_axi_compute_logic_arvalid           (axi_compute_logic_arvalid),
-    .s_axi_compute_logic_arready           (axi_compute_logic_arready),
-    .s_axi_compute_logic_rid               (axi_compute_logic_rid),
-    .s_axi_compute_logic_rdata             (axi_compute_logic_rdata),
-    .s_axi_compute_logic_rresp             (axi_compute_logic_rresp),
-    .s_axi_compute_logic_rlast             (axi_compute_logic_rlast),
-    .s_axi_compute_logic_rvalid            (axi_compute_logic_rvalid),
-    .s_axi_compute_logic_rready            (axi_compute_logic_rready),
-    .s_axi_compute_logic_arlock            (axi_compute_logic_arlock),
-    .s_axi_compute_logic_arqos             (axi_compute_logic_arqos),
-
-    .s_axi_from_sys_crossbar_awid          ({2'd0,axi_from_sys_to_dev_crossbar_awid}),
-    .s_axi_from_sys_crossbar_awaddr        (axi_from_sys_to_dev_crossbar_awaddr),
-    .s_axi_from_sys_crossbar_awqos         (axi_from_sys_to_dev_crossbar_awqos),
-    .s_axi_from_sys_crossbar_awlen         (axi_from_sys_to_dev_crossbar_awlen),
-    .s_axi_from_sys_crossbar_awsize        (axi_from_sys_to_dev_crossbar_awsize),
-    .s_axi_from_sys_crossbar_awburst       (axi_from_sys_to_dev_crossbar_awburst),
-    .s_axi_from_sys_crossbar_awcache       (axi_from_sys_to_dev_crossbar_awcache),
-    .s_axi_from_sys_crossbar_awprot        (axi_from_sys_to_dev_crossbar_awprot),
-    .s_axi_from_sys_crossbar_awvalid       (axi_from_sys_to_dev_crossbar_awvalid),
-    .s_axi_from_sys_crossbar_awready       (axi_from_sys_to_dev_crossbar_awready),
-    .s_axi_from_sys_crossbar_wdata         (axi_from_sys_to_dev_crossbar_wdata),
-    .s_axi_from_sys_crossbar_wstrb         (axi_from_sys_to_dev_crossbar_wstrb),
-    .s_axi_from_sys_crossbar_wlast         (axi_from_sys_to_dev_crossbar_wlast),
-    .s_axi_from_sys_crossbar_wvalid        (axi_from_sys_to_dev_crossbar_wvalid),
-    .s_axi_from_sys_crossbar_wready        (axi_from_sys_to_dev_crossbar_wready),
-    .s_axi_from_sys_crossbar_awlock        (axi_from_sys_to_dev_crossbar_awlock),
-    .s_axi_from_sys_crossbar_bid           (axi_from_sys_to_dev_crossbar_bid),
-    .s_axi_from_sys_crossbar_bresp         (axi_from_sys_to_dev_crossbar_bresp),
-    .s_axi_from_sys_crossbar_bvalid        (axi_from_sys_to_dev_crossbar_bvalid),
-    .s_axi_from_sys_crossbar_bready        (axi_from_sys_to_dev_crossbar_bready),
-    .s_axi_from_sys_crossbar_arid          ({2'd0,axi_from_sys_to_dev_crossbar_arid}),
-    .s_axi_from_sys_crossbar_araddr        (axi_from_sys_to_dev_crossbar_araddr),
-    .s_axi_from_sys_crossbar_arlen         (axi_from_sys_to_dev_crossbar_arlen),
-    .s_axi_from_sys_crossbar_arsize        (axi_from_sys_to_dev_crossbar_arsize),
-    .s_axi_from_sys_crossbar_arburst       (axi_from_sys_to_dev_crossbar_arburst),
-    .s_axi_from_sys_crossbar_arcache       (axi_from_sys_to_dev_crossbar_arcache),
-    .s_axi_from_sys_crossbar_arprot        (axi_from_sys_to_dev_crossbar_arprot),
-    .s_axi_from_sys_crossbar_arvalid       (axi_from_sys_to_dev_crossbar_arvalid),
-    .s_axi_from_sys_crossbar_arready       (axi_from_sys_to_dev_crossbar_arready),
-    .s_axi_from_sys_crossbar_rid           (axi_from_sys_to_dev_crossbar_rid),
-    .s_axi_from_sys_crossbar_rdata         (axi_from_sys_to_dev_crossbar_rdata),
-    .s_axi_from_sys_crossbar_rresp         (axi_from_sys_to_dev_crossbar_rresp),
-    .s_axi_from_sys_crossbar_rlast         (axi_from_sys_to_dev_crossbar_rlast),
-    .s_axi_from_sys_crossbar_rvalid        (axi_from_sys_to_dev_crossbar_rvalid),
-    .s_axi_from_sys_crossbar_rready        (axi_from_sys_to_dev_crossbar_rready),
-    .s_axi_from_sys_crossbar_arlock        (axi_from_sys_to_dev_crossbar_arlock),
-    .s_axi_from_sys_crossbar_arqos         (axi_from_sys_to_dev_crossbar_arqos),
-
-    .m_axi_dev_mem_awaddr                  (axi_dev_mem_awaddr),
-    .m_axi_dev_mem_awprot                  (axi_dev_mem_awprot),
-    .m_axi_dev_mem_awvalid                 (axi_dev_mem_awvalid),
-    .m_axi_dev_mem_awready                 (axi_dev_mem_awready),
-    .m_axi_dev_mem_awsize                  (axi_dev_mem_awsize),
-    .m_axi_dev_mem_awburst                 (axi_dev_mem_awburst),
-    .m_axi_dev_mem_awcache                 (axi_dev_mem_awcache),
-    .m_axi_dev_mem_awlen                   (axi_dev_mem_awlen),
-    .m_axi_dev_mem_awlock                  (axi_dev_mem_awlock),
-    .m_axi_dev_mem_awqos                   (axi_dev_mem_awqos),
-    .m_axi_dev_mem_awregion                (axi_dev_mem_awregion),
-    .m_axi_dev_mem_awid                    (axi_dev_mem_awid),
-    .m_axi_dev_mem_wdata                   (axi_dev_mem_wdata),
-    .m_axi_dev_mem_wstrb                   (axi_dev_mem_wstrb),
-    .m_axi_dev_mem_wvalid                  (axi_dev_mem_wvalid),
-    .m_axi_dev_mem_wready                  (axi_dev_mem_wready),
-    .m_axi_dev_mem_wlast                   (axi_dev_mem_wlast),
-    .m_axi_dev_mem_bresp                   (axi_dev_mem_bresp),
-    .m_axi_dev_mem_bvalid                  (axi_dev_mem_bvalid),
-    .m_axi_dev_mem_bready                  (axi_dev_mem_bready),
-    .m_axi_dev_mem_bid                     (axi_dev_mem_bid),
-    .m_axi_dev_mem_araddr                  (axi_dev_mem_araddr),
-    .m_axi_dev_mem_arprot                  (axi_dev_mem_arprot),
-    .m_axi_dev_mem_arvalid                 (axi_dev_mem_arvalid),
-    .m_axi_dev_mem_arready                 (axi_dev_mem_arready),
-    .m_axi_dev_mem_arsize                  (axi_dev_mem_arsize),
-    .m_axi_dev_mem_arburst                 (axi_dev_mem_arburst),
-    .m_axi_dev_mem_arcache                 (axi_dev_mem_arcache),
-    .m_axi_dev_mem_arlock                  (axi_dev_mem_arlock),
-    .m_axi_dev_mem_arlen                   (axi_dev_mem_arlen),
-    .m_axi_dev_mem_arqos                   (axi_dev_mem_arqos),
-    .m_axi_dev_mem_arregion                (axi_dev_mem_arregion),
-    .m_axi_dev_mem_arid                    (axi_dev_mem_arid),
-    .m_axi_dev_mem_rdata                   (axi_dev_mem_rdata),
-    .m_axi_dev_mem_rresp                   (axi_dev_mem_rresp),
-    .m_axi_dev_mem_rvalid                  (axi_dev_mem_rvalid),
-    .m_axi_dev_mem_rready                  (axi_dev_mem_rready),
-    .m_axi_dev_mem_rlast                   (axi_dev_mem_rlast),
-    .m_axi_dev_mem_rid                     (axi_dev_mem_rid),
-
-    .axis_aclk                             (axis_aclk),
-    .axis_arestn                           (qdma_rstn)
-);
-
-axi_5to2_interconnect_to_sys_mem axi_interconnect_to_sys_mem_inst(
+  axi_5to2_interconnect_to_sys_mem axi_interconnect_to_sys_mem_inst(
     .s_axi_rdma_get_wqe_awid               (axi_rdma_get_wqe_awid),
     .s_axi_rdma_get_wqe_awaddr             (axi_rdma_get_wqe_awaddr),
     .s_axi_rdma_get_wqe_awqos              (axi_rdma_get_wqe_awqos),
@@ -2272,215 +1987,386 @@ BUFG hbm_ref_clk_bufg (
     .O(HBM_REF_CLK)
     );
   
-hbm_bd_wrapper hbm_inst (
-  .s_axi_hbm_araddr                    (axi_dev_mem_araddr),
-  .s_axi_hbm_arburst                   (axi_dev_mem_arburst),
-  .s_axi_hbm_arcache                   (axi_dev_mem_arcache),
-  .s_axi_hbm_arid                      (axi_dev_mem_arid),
-  .s_axi_hbm_arlen                     (axi_dev_mem_arlen),
-  .s_axi_hbm_arlock                    (axi_dev_mem_arlock),
-  .s_axi_hbm_arprot                    (axi_dev_mem_arprot),
-  .s_axi_hbm_arqos                     (axi_dev_mem_arqos),
-  .s_axi_hbm_arready                   (axi_dev_mem_arready),
-  .s_axi_hbm_arsize                    (axi_dev_mem_arsize),
-  .s_axi_hbm_aruser                    (axi_dev_mem_aruser),
-  .s_axi_hbm_arvalid                   (axi_dev_mem_arvalid),
-  .s_axi_hbm_awaddr                    (axi_dev_mem_awaddr),
-  .s_axi_hbm_awburst                   (axi_dev_mem_awburst),
-  .s_axi_hbm_awcache                   (axi_dev_mem_awcache),
-  .s_axi_hbm_awid                      (axi_dev_mem_awid),
-  .s_axi_hbm_awlen                     (axi_dev_mem_awlen),
-  .s_axi_hbm_awlock                    (axi_dev_mem_awlock),
-  .s_axi_hbm_awprot                    (axi_dev_mem_awprot),
-  .s_axi_hbm_awqos                     (axi_dev_mem_awqos),
-  .s_axi_hbm_awready                   (axi_dev_mem_awready),
-  .s_axi_hbm_awsize                    (axi_dev_mem_awsize),
-  .s_axi_hbm_awuser                    (axi_dev_mem_awuser),
-  .s_axi_hbm_awvalid                   (axi_dev_mem_awvalid),
-  .s_axi_hbm_bid                       (axi_dev_mem_bid),
-  .s_axi_hbm_bready                    (axi_dev_mem_bready),
-  .s_axi_hbm_bresp                     (axi_dev_mem_bresp),
-  .s_axi_hbm_bvalid                    (axi_dev_mem_bvalid),
-  .s_axi_hbm_rdata                     (axi_dev_mem_rdata),
-  .s_axi_hbm_rid                       (axi_dev_mem_rid),
-  .s_axi_hbm_rlast                     (axi_dev_mem_rlast),
-  .s_axi_hbm_rready                    (axi_dev_mem_rready),
-  .s_axi_hbm_rresp                     (axi_dev_mem_rresp),
-  .s_axi_hbm_rvalid                    (axi_dev_mem_rvalid),
-  .s_axi_hbm_wdata                     (axi_dev_mem_wdata),
-  .s_axi_hbm_wlast                     (axi_dev_mem_wlast),
-  .s_axi_hbm_wready                    (axi_dev_mem_wready),
-  .s_axi_hbm_wstrb                     (axi_dev_mem_wstrb),
-  .s_axi_hbm_wuser                     (axi_dev_mem_wuser),
-  .s_axi_hbm_wvalid                    (axi_dev_mem_wvalid),
-  .axi_clk                             (axis_aclk),
-  .axi_resetn                          (powerup_rstn),
-  .hbm_ref_clk                         (HBM_REF_CLK)
+// HBM block design (mem_ctrl/au55c/vivado_ip/hbm_multichannel.tcl): 6 AXI4 ports at axis_aclk,
+// each with its own SmartConnect + RAMA + HBM SAXI, all reaching the whole 16 GB:
+//   QDMA_AXI    - QDMA MM (host)
+//   SYS2DEV_AXI - system -> device crossbar (RDMA core)
+//   DPA_i_AXI   - DPA lane i (lanes >= dpa_pkg::N_LANES are tied off)
+// Port IDs are 5 bits, addresses 34 bits (16 GB): narrower IDs are zero-extended, the address is
+// the device memory offset.
+localparam int unsigned HBM_DPA_PORTS = 4; // DPA_0..3_AXI in hbm_multichannel.tcl
+
+logic [4:0] hbm_qdma_bid, hbm_qdma_rid;
+assign axi_qdma_mm_bid = hbm_qdma_bid[3:0];
+assign axi_qdma_mm_rid = hbm_qdma_rid[3:0];
+
+initial begin
+  assert (HBM_DPA_PORTS == dpa_pkg::MAX_HBM_LANES)
+    else $fatal(1, "open_nic_shell: HBM block design has %0d DPA ports, dpa_pkg::MAX_HBM_LANES=%0d", HBM_DPA_PORTS, dpa_pkg::MAX_HBM_LANES);
+  assert (dpa_pkg::N_LANES <= HBM_DPA_PORTS)
+    else $fatal(1, "open_nic_shell: N_LANES=%0d, the HBM block design has %0d DPA ports", dpa_pkg::N_LANES, HBM_DPA_PORTS);
+end
+
+logic   [4:0] hbm_dpa_awid    [HBM_DPA_PORTS];
+logic  [33:0] hbm_dpa_awaddr  [HBM_DPA_PORTS];
+logic   [7:0] hbm_dpa_awlen   [HBM_DPA_PORTS];
+logic   [2:0] hbm_dpa_awsize  [HBM_DPA_PORTS];
+logic   [1:0] hbm_dpa_awburst [HBM_DPA_PORTS];
+logic         hbm_dpa_awlock  [HBM_DPA_PORTS];
+logic   [3:0] hbm_dpa_awcache [HBM_DPA_PORTS];
+logic   [2:0] hbm_dpa_awprot  [HBM_DPA_PORTS];
+logic   [3:0] hbm_dpa_awqos   [HBM_DPA_PORTS];
+logic         hbm_dpa_awvalid [HBM_DPA_PORTS];
+logic         hbm_dpa_awready [HBM_DPA_PORTS];
+logic [511:0] hbm_dpa_wdata   [HBM_DPA_PORTS];
+logic  [63:0] hbm_dpa_wstrb   [HBM_DPA_PORTS];
+logic         hbm_dpa_wlast   [HBM_DPA_PORTS];
+logic         hbm_dpa_wvalid  [HBM_DPA_PORTS];
+logic         hbm_dpa_wready  [HBM_DPA_PORTS];
+logic   [4:0] hbm_dpa_bid     [HBM_DPA_PORTS];
+logic   [1:0] hbm_dpa_bresp   [HBM_DPA_PORTS];
+logic         hbm_dpa_bvalid  [HBM_DPA_PORTS];
+logic         hbm_dpa_bready  [HBM_DPA_PORTS];
+logic   [4:0] hbm_dpa_arid    [HBM_DPA_PORTS];
+logic  [33:0] hbm_dpa_araddr  [HBM_DPA_PORTS];
+logic   [7:0] hbm_dpa_arlen   [HBM_DPA_PORTS];
+logic   [2:0] hbm_dpa_arsize  [HBM_DPA_PORTS];
+logic   [1:0] hbm_dpa_arburst [HBM_DPA_PORTS];
+logic         hbm_dpa_arlock  [HBM_DPA_PORTS];
+logic   [3:0] hbm_dpa_arcache [HBM_DPA_PORTS];
+logic   [2:0] hbm_dpa_arprot  [HBM_DPA_PORTS];
+logic   [3:0] hbm_dpa_arqos   [HBM_DPA_PORTS];
+logic         hbm_dpa_arvalid [HBM_DPA_PORTS];
+logic         hbm_dpa_arready [HBM_DPA_PORTS];
+logic   [4:0] hbm_dpa_rid     [HBM_DPA_PORTS];
+logic [511:0] hbm_dpa_rdata   [HBM_DPA_PORTS];
+logic   [1:0] hbm_dpa_rresp   [HBM_DPA_PORTS];
+logic         hbm_dpa_rlast   [HBM_DPA_PORTS];
+logic         hbm_dpa_rvalid  [HBM_DPA_PORTS];
+logic         hbm_dpa_rready  [HBM_DPA_PORTS];
+
+for (genvar i = 0; i < HBM_DPA_PORTS; i++) begin : gen_hbm_dpa
+  if (i < dpa_pkg::N_LANES) begin : gen_lane
+    assign hbm_dpa_awid[i]    = 5'(axim_dpa_to_dram[i].aw_id);
+    assign hbm_dpa_awaddr[i]  = axim_dpa_to_dram[i].aw_addr[33:0];
+    assign hbm_dpa_awlen[i]   = axim_dpa_to_dram[i].aw_len;
+    assign hbm_dpa_awsize[i]  = axim_dpa_to_dram[i].aw_size;
+    assign hbm_dpa_awburst[i] = axim_dpa_to_dram[i].aw_burst;
+    assign hbm_dpa_awlock[i]  = axim_dpa_to_dram[i].aw_lock;
+    assign hbm_dpa_awcache[i] = axim_dpa_to_dram[i].aw_cache;
+    assign hbm_dpa_awprot[i]  = axim_dpa_to_dram[i].aw_prot;
+    assign hbm_dpa_awqos[i]   = axim_dpa_to_dram[i].aw_qos;
+    assign hbm_dpa_awvalid[i] = axim_dpa_to_dram[i].aw_valid;
+    assign axim_dpa_to_dram[i].aw_ready = hbm_dpa_awready[i];
+
+    assign hbm_dpa_wdata[i]   = axim_dpa_to_dram[i].w_data;
+    assign hbm_dpa_wstrb[i]   = axim_dpa_to_dram[i].w_strb;
+    assign hbm_dpa_wlast[i]   = axim_dpa_to_dram[i].w_last;
+    assign hbm_dpa_wvalid[i]  = axim_dpa_to_dram[i].w_valid;
+    assign axim_dpa_to_dram[i].w_ready = hbm_dpa_wready[i];
+
+    assign axim_dpa_to_dram[i].b_id    = hbm_dpa_bid[i][cache_ss_pkg::IdWidth-1:0];
+    assign axim_dpa_to_dram[i].b_resp  = hbm_dpa_bresp[i];
+    assign axim_dpa_to_dram[i].b_user  = '0;
+    assign axim_dpa_to_dram[i].b_valid = hbm_dpa_bvalid[i];
+    assign hbm_dpa_bready[i]  = axim_dpa_to_dram[i].b_ready;
+
+    assign hbm_dpa_arid[i]    = 5'(axim_dpa_to_dram[i].ar_id);
+    assign hbm_dpa_araddr[i]  = axim_dpa_to_dram[i].ar_addr[33:0];
+    assign hbm_dpa_arlen[i]   = axim_dpa_to_dram[i].ar_len;
+    assign hbm_dpa_arsize[i]  = axim_dpa_to_dram[i].ar_size;
+    assign hbm_dpa_arburst[i] = axim_dpa_to_dram[i].ar_burst;
+    assign hbm_dpa_arlock[i]  = axim_dpa_to_dram[i].ar_lock;
+    assign hbm_dpa_arcache[i] = axim_dpa_to_dram[i].ar_cache;
+    assign hbm_dpa_arprot[i]  = axim_dpa_to_dram[i].ar_prot;
+    assign hbm_dpa_arqos[i]   = axim_dpa_to_dram[i].ar_qos;
+    assign hbm_dpa_arvalid[i] = axim_dpa_to_dram[i].ar_valid;
+    assign axim_dpa_to_dram[i].ar_ready = hbm_dpa_arready[i];
+
+    assign axim_dpa_to_dram[i].r_id    = hbm_dpa_rid[i][cache_ss_pkg::IdWidth-1:0];
+    assign axim_dpa_to_dram[i].r_data  = hbm_dpa_rdata[i];
+    assign axim_dpa_to_dram[i].r_resp  = hbm_dpa_rresp[i];
+    assign axim_dpa_to_dram[i].r_last  = hbm_dpa_rlast[i];
+    assign axim_dpa_to_dram[i].r_user  = '0;
+    assign axim_dpa_to_dram[i].r_valid = hbm_dpa_rvalid[i];
+    assign hbm_dpa_rready[i]  = axim_dpa_to_dram[i].r_ready;
+  end else begin : gen_unused
+    assign hbm_dpa_awid[i]    = '0;
+    assign hbm_dpa_awaddr[i]  = '0;
+    assign hbm_dpa_awlen[i]   = '0;
+    assign hbm_dpa_awsize[i]  = '0;
+    assign hbm_dpa_awburst[i] = '0;
+    assign hbm_dpa_awlock[i]  = '0;
+    assign hbm_dpa_awcache[i] = '0;
+    assign hbm_dpa_awprot[i]  = '0;
+    assign hbm_dpa_awqos[i]   = '0;
+    assign hbm_dpa_awvalid[i] = 1'b0;
+    assign hbm_dpa_wdata[i]   = '0;
+    assign hbm_dpa_wstrb[i]   = '0;
+    assign hbm_dpa_wlast[i]   = 1'b0;
+    assign hbm_dpa_wvalid[i]  = 1'b0;
+    assign hbm_dpa_bready[i]  = 1'b1;
+    assign hbm_dpa_arid[i]    = '0;
+    assign hbm_dpa_araddr[i]  = '0;
+    assign hbm_dpa_arlen[i]   = '0;
+    assign hbm_dpa_arsize[i]  = '0;
+    assign hbm_dpa_arburst[i] = '0;
+    assign hbm_dpa_arlock[i]  = '0;
+    assign hbm_dpa_arcache[i] = '0;
+    assign hbm_dpa_arprot[i]  = '0;
+    assign hbm_dpa_arqos[i]   = '0;
+    assign hbm_dpa_arvalid[i] = 1'b0;
+    assign hbm_dpa_rready[i]  = 1'b1;
+  end
+end
+
+hbm_interface_wrapper hbm_inst (
+  // ch 0: QDMA MM
+  .QDMA_AXI_awid       ({1'b0, axi_qdma_mm_awid}),
+  .QDMA_AXI_awaddr     (axi_qdma_mm_awaddr[33:0]),
+  .QDMA_AXI_awlen      (axi_qdma_mm_awlen),
+  .QDMA_AXI_awsize     (axi_qdma_mm_awsize),
+  .QDMA_AXI_awburst    (axi_qdma_mm_awburst),
+  .QDMA_AXI_awlock     (axi_qdma_mm_awlock),
+  .QDMA_AXI_awcache    (axi_qdma_mm_awcache),
+  .QDMA_AXI_awprot     (axi_qdma_mm_awprot),
+  .QDMA_AXI_awqos      (axi_qdma_mm_awqos),
+  .QDMA_AXI_awvalid    (axi_qdma_mm_awvalid),
+  .QDMA_AXI_awready    (axi_qdma_mm_awready),
+  .QDMA_AXI_wdata      (axi_qdma_mm_wdata),
+  .QDMA_AXI_wstrb      (axi_qdma_mm_wstrb),
+  .QDMA_AXI_wlast      (axi_qdma_mm_wlast),
+  .QDMA_AXI_wvalid     (axi_qdma_mm_wvalid),
+  .QDMA_AXI_wready     (axi_qdma_mm_wready),
+  .QDMA_AXI_bid        (hbm_qdma_bid),
+  .QDMA_AXI_bresp      (axi_qdma_mm_bresp),
+  .QDMA_AXI_bvalid     (axi_qdma_mm_bvalid),
+  .QDMA_AXI_bready     (axi_qdma_mm_bready),
+  .QDMA_AXI_arid       ({1'b0, axi_qdma_mm_arid}),
+  .QDMA_AXI_araddr     (axi_qdma_mm_araddr[33:0]),
+  .QDMA_AXI_arlen      (axi_qdma_mm_arlen),
+  .QDMA_AXI_arsize     (axi_qdma_mm_arsize),
+  .QDMA_AXI_arburst    (axi_qdma_mm_arburst),
+  .QDMA_AXI_arlock     (axi_qdma_mm_arlock),
+  .QDMA_AXI_arcache    (axi_qdma_mm_arcache),
+  .QDMA_AXI_arprot     (axi_qdma_mm_arprot),
+  .QDMA_AXI_arqos      (axi_qdma_mm_arqos),
+  .QDMA_AXI_arvalid    (axi_qdma_mm_arvalid),
+  .QDMA_AXI_arready    (axi_qdma_mm_arready),
+  .QDMA_AXI_rid        (hbm_qdma_rid),
+  .QDMA_AXI_rdata      (axi_qdma_mm_rdata),
+  .QDMA_AXI_rresp      (axi_qdma_mm_rresp),
+  .QDMA_AXI_rlast      (axi_qdma_mm_rlast),
+  .QDMA_AXI_rvalid     (axi_qdma_mm_rvalid),
+  .QDMA_AXI_rready     (axi_qdma_mm_rready),
+
+  // ch 1: system -> device crossbar (RDMA core)
+  .SYS2DEV_AXI_awid    ({2'b0, axi_from_sys_to_dev_crossbar_awid}),
+  .SYS2DEV_AXI_awaddr  (axi_from_sys_to_dev_crossbar_awaddr[33:0]),
+  .SYS2DEV_AXI_awlen   (axi_from_sys_to_dev_crossbar_awlen),
+  .SYS2DEV_AXI_awsize  (axi_from_sys_to_dev_crossbar_awsize),
+  .SYS2DEV_AXI_awburst (axi_from_sys_to_dev_crossbar_awburst),
+  .SYS2DEV_AXI_awlock  (axi_from_sys_to_dev_crossbar_awlock),
+  .SYS2DEV_AXI_awcache (axi_from_sys_to_dev_crossbar_awcache),
+  .SYS2DEV_AXI_awprot  (axi_from_sys_to_dev_crossbar_awprot),
+  .SYS2DEV_AXI_awqos   (axi_from_sys_to_dev_crossbar_awqos),
+  .SYS2DEV_AXI_awvalid (axi_from_sys_to_dev_crossbar_awvalid),
+  .SYS2DEV_AXI_awready (axi_from_sys_to_dev_crossbar_awready),
+  .SYS2DEV_AXI_wdata   (axi_from_sys_to_dev_crossbar_wdata),
+  .SYS2DEV_AXI_wstrb   (axi_from_sys_to_dev_crossbar_wstrb),
+  .SYS2DEV_AXI_wlast   (axi_from_sys_to_dev_crossbar_wlast),
+  .SYS2DEV_AXI_wvalid  (axi_from_sys_to_dev_crossbar_wvalid),
+  .SYS2DEV_AXI_wready  (axi_from_sys_to_dev_crossbar_wready),
+  .SYS2DEV_AXI_bid     (axi_from_sys_to_dev_crossbar_bid),
+  .SYS2DEV_AXI_bresp   (axi_from_sys_to_dev_crossbar_bresp),
+  .SYS2DEV_AXI_bvalid  (axi_from_sys_to_dev_crossbar_bvalid),
+  .SYS2DEV_AXI_bready  (axi_from_sys_to_dev_crossbar_bready),
+  .SYS2DEV_AXI_arid    ({2'b0, axi_from_sys_to_dev_crossbar_arid}),
+  .SYS2DEV_AXI_araddr  (axi_from_sys_to_dev_crossbar_araddr[33:0]),
+  .SYS2DEV_AXI_arlen   (axi_from_sys_to_dev_crossbar_arlen),
+  .SYS2DEV_AXI_arsize  (axi_from_sys_to_dev_crossbar_arsize),
+  .SYS2DEV_AXI_arburst (axi_from_sys_to_dev_crossbar_arburst),
+  .SYS2DEV_AXI_arlock  (axi_from_sys_to_dev_crossbar_arlock),
+  .SYS2DEV_AXI_arcache (axi_from_sys_to_dev_crossbar_arcache),
+  .SYS2DEV_AXI_arprot  (axi_from_sys_to_dev_crossbar_arprot),
+  .SYS2DEV_AXI_arqos   (axi_from_sys_to_dev_crossbar_arqos),
+  .SYS2DEV_AXI_arvalid (axi_from_sys_to_dev_crossbar_arvalid),
+  .SYS2DEV_AXI_arready (axi_from_sys_to_dev_crossbar_arready),
+  .SYS2DEV_AXI_rid     (axi_from_sys_to_dev_crossbar_rid),
+  .SYS2DEV_AXI_rdata   (axi_from_sys_to_dev_crossbar_rdata),
+  .SYS2DEV_AXI_rresp   (axi_from_sys_to_dev_crossbar_rresp),
+  .SYS2DEV_AXI_rlast   (axi_from_sys_to_dev_crossbar_rlast),
+  .SYS2DEV_AXI_rvalid  (axi_from_sys_to_dev_crossbar_rvalid),
+  .SYS2DEV_AXI_rready  (axi_from_sys_to_dev_crossbar_rready),
+
+  // ch 2: DPA lane 0
+  .DPA_0_AXI_awid     (hbm_dpa_awid[0]),
+  .DPA_0_AXI_awaddr   (hbm_dpa_awaddr[0]),
+  .DPA_0_AXI_awlen    (hbm_dpa_awlen[0]),
+  .DPA_0_AXI_awsize   (hbm_dpa_awsize[0]),
+  .DPA_0_AXI_awburst  (hbm_dpa_awburst[0]),
+  .DPA_0_AXI_awlock   (hbm_dpa_awlock[0]),
+  .DPA_0_AXI_awcache  (hbm_dpa_awcache[0]),
+  .DPA_0_AXI_awprot   (hbm_dpa_awprot[0]),
+  .DPA_0_AXI_awqos    (hbm_dpa_awqos[0]),
+  .DPA_0_AXI_awvalid  (hbm_dpa_awvalid[0]),
+  .DPA_0_AXI_awready  (hbm_dpa_awready[0]),
+  .DPA_0_AXI_wdata    (hbm_dpa_wdata[0]),
+  .DPA_0_AXI_wstrb    (hbm_dpa_wstrb[0]),
+  .DPA_0_AXI_wlast    (hbm_dpa_wlast[0]),
+  .DPA_0_AXI_wvalid   (hbm_dpa_wvalid[0]),
+  .DPA_0_AXI_wready   (hbm_dpa_wready[0]),
+  .DPA_0_AXI_bid      (hbm_dpa_bid[0]),
+  .DPA_0_AXI_bresp    (hbm_dpa_bresp[0]),
+  .DPA_0_AXI_bvalid   (hbm_dpa_bvalid[0]),
+  .DPA_0_AXI_bready   (hbm_dpa_bready[0]),
+  .DPA_0_AXI_arid     (hbm_dpa_arid[0]),
+  .DPA_0_AXI_araddr   (hbm_dpa_araddr[0]),
+  .DPA_0_AXI_arlen    (hbm_dpa_arlen[0]),
+  .DPA_0_AXI_arsize   (hbm_dpa_arsize[0]),
+  .DPA_0_AXI_arburst  (hbm_dpa_arburst[0]),
+  .DPA_0_AXI_arlock   (hbm_dpa_arlock[0]),
+  .DPA_0_AXI_arcache  (hbm_dpa_arcache[0]),
+  .DPA_0_AXI_arprot   (hbm_dpa_arprot[0]),
+  .DPA_0_AXI_arqos    (hbm_dpa_arqos[0]),
+  .DPA_0_AXI_arvalid  (hbm_dpa_arvalid[0]),
+  .DPA_0_AXI_arready  (hbm_dpa_arready[0]),
+  .DPA_0_AXI_rid      (hbm_dpa_rid[0]),
+  .DPA_0_AXI_rdata    (hbm_dpa_rdata[0]),
+  .DPA_0_AXI_rresp    (hbm_dpa_rresp[0]),
+  .DPA_0_AXI_rlast    (hbm_dpa_rlast[0]),
+  .DPA_0_AXI_rvalid   (hbm_dpa_rvalid[0]),
+  .DPA_0_AXI_rready   (hbm_dpa_rready[0]),
+
+  // ch 3: DPA lane 1
+  .DPA_1_AXI_awid     (hbm_dpa_awid[1]),
+  .DPA_1_AXI_awaddr   (hbm_dpa_awaddr[1]),
+  .DPA_1_AXI_awlen    (hbm_dpa_awlen[1]),
+  .DPA_1_AXI_awsize   (hbm_dpa_awsize[1]),
+  .DPA_1_AXI_awburst  (hbm_dpa_awburst[1]),
+  .DPA_1_AXI_awlock   (hbm_dpa_awlock[1]),
+  .DPA_1_AXI_awcache  (hbm_dpa_awcache[1]),
+  .DPA_1_AXI_awprot   (hbm_dpa_awprot[1]),
+  .DPA_1_AXI_awqos    (hbm_dpa_awqos[1]),
+  .DPA_1_AXI_awvalid  (hbm_dpa_awvalid[1]),
+  .DPA_1_AXI_awready  (hbm_dpa_awready[1]),
+  .DPA_1_AXI_wdata    (hbm_dpa_wdata[1]),
+  .DPA_1_AXI_wstrb    (hbm_dpa_wstrb[1]),
+  .DPA_1_AXI_wlast    (hbm_dpa_wlast[1]),
+  .DPA_1_AXI_wvalid   (hbm_dpa_wvalid[1]),
+  .DPA_1_AXI_wready   (hbm_dpa_wready[1]),
+  .DPA_1_AXI_bid      (hbm_dpa_bid[1]),
+  .DPA_1_AXI_bresp    (hbm_dpa_bresp[1]),
+  .DPA_1_AXI_bvalid   (hbm_dpa_bvalid[1]),
+  .DPA_1_AXI_bready   (hbm_dpa_bready[1]),
+  .DPA_1_AXI_arid     (hbm_dpa_arid[1]),
+  .DPA_1_AXI_araddr   (hbm_dpa_araddr[1]),
+  .DPA_1_AXI_arlen    (hbm_dpa_arlen[1]),
+  .DPA_1_AXI_arsize   (hbm_dpa_arsize[1]),
+  .DPA_1_AXI_arburst  (hbm_dpa_arburst[1]),
+  .DPA_1_AXI_arlock   (hbm_dpa_arlock[1]),
+  .DPA_1_AXI_arcache  (hbm_dpa_arcache[1]),
+  .DPA_1_AXI_arprot   (hbm_dpa_arprot[1]),
+  .DPA_1_AXI_arqos    (hbm_dpa_arqos[1]),
+  .DPA_1_AXI_arvalid  (hbm_dpa_arvalid[1]),
+  .DPA_1_AXI_arready  (hbm_dpa_arready[1]),
+  .DPA_1_AXI_rid      (hbm_dpa_rid[1]),
+  .DPA_1_AXI_rdata    (hbm_dpa_rdata[1]),
+  .DPA_1_AXI_rresp    (hbm_dpa_rresp[1]),
+  .DPA_1_AXI_rlast    (hbm_dpa_rlast[1]),
+  .DPA_1_AXI_rvalid   (hbm_dpa_rvalid[1]),
+  .DPA_1_AXI_rready   (hbm_dpa_rready[1]),
+
+  // ch 4: DPA lane 2
+  .DPA_2_AXI_awid     (hbm_dpa_awid[2]),
+  .DPA_2_AXI_awaddr   (hbm_dpa_awaddr[2]),
+  .DPA_2_AXI_awlen    (hbm_dpa_awlen[2]),
+  .DPA_2_AXI_awsize   (hbm_dpa_awsize[2]),
+  .DPA_2_AXI_awburst  (hbm_dpa_awburst[2]),
+  .DPA_2_AXI_awlock   (hbm_dpa_awlock[2]),
+  .DPA_2_AXI_awcache  (hbm_dpa_awcache[2]),
+  .DPA_2_AXI_awprot   (hbm_dpa_awprot[2]),
+  .DPA_2_AXI_awqos    (hbm_dpa_awqos[2]),
+  .DPA_2_AXI_awvalid  (hbm_dpa_awvalid[2]),
+  .DPA_2_AXI_awready  (hbm_dpa_awready[2]),
+  .DPA_2_AXI_wdata    (hbm_dpa_wdata[2]),
+  .DPA_2_AXI_wstrb    (hbm_dpa_wstrb[2]),
+  .DPA_2_AXI_wlast    (hbm_dpa_wlast[2]),
+  .DPA_2_AXI_wvalid   (hbm_dpa_wvalid[2]),
+  .DPA_2_AXI_wready   (hbm_dpa_wready[2]),
+  .DPA_2_AXI_bid      (hbm_dpa_bid[2]),
+  .DPA_2_AXI_bresp    (hbm_dpa_bresp[2]),
+  .DPA_2_AXI_bvalid   (hbm_dpa_bvalid[2]),
+  .DPA_2_AXI_bready   (hbm_dpa_bready[2]),
+  .DPA_2_AXI_arid     (hbm_dpa_arid[2]),
+  .DPA_2_AXI_araddr   (hbm_dpa_araddr[2]),
+  .DPA_2_AXI_arlen    (hbm_dpa_arlen[2]),
+  .DPA_2_AXI_arsize   (hbm_dpa_arsize[2]),
+  .DPA_2_AXI_arburst  (hbm_dpa_arburst[2]),
+  .DPA_2_AXI_arlock   (hbm_dpa_arlock[2]),
+  .DPA_2_AXI_arcache  (hbm_dpa_arcache[2]),
+  .DPA_2_AXI_arprot   (hbm_dpa_arprot[2]),
+  .DPA_2_AXI_arqos    (hbm_dpa_arqos[2]),
+  .DPA_2_AXI_arvalid  (hbm_dpa_arvalid[2]),
+  .DPA_2_AXI_arready  (hbm_dpa_arready[2]),
+  .DPA_2_AXI_rid      (hbm_dpa_rid[2]),
+  .DPA_2_AXI_rdata    (hbm_dpa_rdata[2]),
+  .DPA_2_AXI_rresp    (hbm_dpa_rresp[2]),
+  .DPA_2_AXI_rlast    (hbm_dpa_rlast[2]),
+  .DPA_2_AXI_rvalid   (hbm_dpa_rvalid[2]),
+  .DPA_2_AXI_rready   (hbm_dpa_rready[2]),
+
+  // ch 5: DPA lane 3
+  .DPA_3_AXI_awid     (hbm_dpa_awid[3]),
+  .DPA_3_AXI_awaddr   (hbm_dpa_awaddr[3]),
+  .DPA_3_AXI_awlen    (hbm_dpa_awlen[3]),
+  .DPA_3_AXI_awsize   (hbm_dpa_awsize[3]),
+  .DPA_3_AXI_awburst  (hbm_dpa_awburst[3]),
+  .DPA_3_AXI_awlock   (hbm_dpa_awlock[3]),
+  .DPA_3_AXI_awcache  (hbm_dpa_awcache[3]),
+  .DPA_3_AXI_awprot   (hbm_dpa_awprot[3]),
+  .DPA_3_AXI_awqos    (hbm_dpa_awqos[3]),
+  .DPA_3_AXI_awvalid  (hbm_dpa_awvalid[3]),
+  .DPA_3_AXI_awready  (hbm_dpa_awready[3]),
+  .DPA_3_AXI_wdata    (hbm_dpa_wdata[3]),
+  .DPA_3_AXI_wstrb    (hbm_dpa_wstrb[3]),
+  .DPA_3_AXI_wlast    (hbm_dpa_wlast[3]),
+  .DPA_3_AXI_wvalid   (hbm_dpa_wvalid[3]),
+  .DPA_3_AXI_wready   (hbm_dpa_wready[3]),
+  .DPA_3_AXI_bid      (hbm_dpa_bid[3]),
+  .DPA_3_AXI_bresp    (hbm_dpa_bresp[3]),
+  .DPA_3_AXI_bvalid   (hbm_dpa_bvalid[3]),
+  .DPA_3_AXI_bready   (hbm_dpa_bready[3]),
+  .DPA_3_AXI_arid     (hbm_dpa_arid[3]),
+  .DPA_3_AXI_araddr   (hbm_dpa_araddr[3]),
+  .DPA_3_AXI_arlen    (hbm_dpa_arlen[3]),
+  .DPA_3_AXI_arsize   (hbm_dpa_arsize[3]),
+  .DPA_3_AXI_arburst  (hbm_dpa_arburst[3]),
+  .DPA_3_AXI_arlock   (hbm_dpa_arlock[3]),
+  .DPA_3_AXI_arcache  (hbm_dpa_arcache[3]),
+  .DPA_3_AXI_arprot   (hbm_dpa_arprot[3]),
+  .DPA_3_AXI_arqos    (hbm_dpa_arqos[3]),
+  .DPA_3_AXI_arvalid  (hbm_dpa_arvalid[3]),
+  .DPA_3_AXI_arready  (hbm_dpa_arready[3]),
+  .DPA_3_AXI_rid      (hbm_dpa_rid[3]),
+  .DPA_3_AXI_rdata    (hbm_dpa_rdata[3]),
+  .DPA_3_AXI_rresp    (hbm_dpa_rresp[3]),
+  .DPA_3_AXI_rlast    (hbm_dpa_rlast[3]),
+  .DPA_3_AXI_rvalid   (hbm_dpa_rvalid[3]),
+  .DPA_3_AXI_rready   (hbm_dpa_rready[3]),
+
+  .axi_clk             (axis_aclk),
+  .aresetn_0           (powerup_rstn),
+  .HBM_REF_CLK_0_0     (HBM_REF_CLK),
+  .apb_complete_0_0    (),
+  .apb_complete_1_0    (),
+  .hbm_cattrip_0       (),
+  .hbm_cattrip_1       (),
+  .hbm_temp_0          (),
+  .hbm_temp_1          (),
+  .hbm_clk_locked      ()
 );
 
-`else
-
- axi_clock_converter_for_mem  axi_clock_converter_for_ddr_inst (
-   .s_axi_aclk      (axis_aclk),
-   .s_axi_aresetn   (qdma_rstn),
-   .s_axi_awid      (axi_dev_mem_awid),
-   .s_axi_awaddr    (axi_dev_mem_awaddr),
-   .s_axi_awlen     (axi_dev_mem_awlen),
-   .s_axi_awsize    (axi_dev_mem_awsize),
-   .s_axi_awburst   (axi_dev_mem_awburst),
-   .s_axi_awlock    (1'b0),
-   .s_axi_awcache   (4'b0),
-   .s_axi_awprot    (3'b0),
-   .s_axi_awregion  (4'b0),
-   .s_axi_awqos     (4'b0),
-   .s_axi_awvalid   (axi_dev_mem_awvalid),
-   .s_axi_awready   (axi_dev_mem_awready),
-   .s_axi_wdata     (axi_dev_mem_wdata),
-   .s_axi_wstrb     (axi_dev_mem_wstrb),
-   .s_axi_wlast     (axi_dev_mem_wlast),
-   .s_axi_wvalid    (axi_dev_mem_wvalid),
-   .s_axi_wready    (axi_dev_mem_wready),
-   .s_axi_bid       (axi_dev_mem_bid),
-   .s_axi_bresp     (axi_dev_mem_bresp),
-   .s_axi_bvalid    (axi_dev_mem_bvalid),
-   .s_axi_bready    (axi_dev_mem_bready),
-   .s_axi_arid      (axi_dev_mem_arid),
-   .s_axi_araddr    (axi_dev_mem_araddr),
-   .s_axi_arlen     (axi_dev_mem_arlen),
-   .s_axi_arsize    (axi_dev_mem_arsize),
-   .s_axi_arburst   (axi_dev_mem_arburst),
-   .s_axi_arlock    (1'b0),
-   .s_axi_arcache   (4'b0),
-   .s_axi_arprot    (3'b0),
-   .s_axi_arregion  (4'b0),
-   .s_axi_arqos     (4'b0),
-   .s_axi_arvalid   (axi_dev_mem_arvalid),
-   .s_axi_arready   (axi_dev_mem_arready),
-   .s_axi_rid       (axi_dev_mem_rid),
-   .s_axi_rdata     (axi_dev_mem_rdata),
-   .s_axi_rresp     (axi_dev_mem_rresp),
-   .s_axi_rlast     (axi_dev_mem_rlast),
-   .s_axi_rvalid    (axi_dev_mem_rvalid),
-   .s_axi_rready    (axi_dev_mem_rready),
-   .m_axi_aclk      (c0_ddr4_ui_clk),
-   .m_axi_aresetn   (c0_ddr4_ui_clk_sync_rst),
-   .m_axi_awid      (axi_from_clk_converter_to_ddr4_awid),
-   .m_axi_awaddr    (axi_from_clk_converter_to_ddr4_awaddr),
-   .m_axi_awlen     (axi_from_clk_converter_to_ddr4_awlen),
-   .m_axi_awsize    (axi_from_clk_converter_to_ddr4_awsize),
-   .m_axi_awburst   (axi_from_clk_converter_to_ddr4_awburst),
-   .m_axi_awlock    (axi_from_clk_converter_to_ddr4_awlock),
-   .m_axi_awcache   (axi_from_clk_converter_to_ddr4_awcache),
-   .m_axi_awprot    (axi_from_clk_converter_to_ddr4_awprot),
-   .m_axi_awregion  (axi_from_clk_converter_to_ddr4_awregion),
-   .m_axi_awqos     (axi_from_clk_converter_to_ddr4_awqos),
-   .m_axi_awvalid   (axi_from_clk_converter_to_ddr4_awvalid),
-   .m_axi_awready   (axi_from_clk_converter_to_ddr4_awready),
-   .m_axi_wdata     (axi_from_clk_converter_to_ddr4_wdata),
-   .m_axi_wstrb     (axi_from_clk_converter_to_ddr4_wstrb),
-   .m_axi_wlast     (axi_from_clk_converter_to_ddr4_wlast),
-   .m_axi_wvalid    (axi_from_clk_converter_to_ddr4_wvalid),
-   .m_axi_wready    (axi_from_clk_converter_to_ddr4_wready),
-   .m_axi_bid       (axi_from_clk_converter_to_ddr4_bid),
-   .m_axi_bresp     (axi_from_clk_converter_to_ddr4_bresp),
-   .m_axi_bvalid    (axi_from_clk_converter_to_ddr4_bvalid),
-   .m_axi_bready    (axi_from_clk_converter_to_ddr4_bready),
-   .m_axi_arid      (axi_from_clk_converter_to_ddr4_arid),
-   .m_axi_araddr    (axi_from_clk_converter_to_ddr4_araddr),
-   .m_axi_arlen     (axi_from_clk_converter_to_ddr4_arlen),
-   .m_axi_arsize    (axi_from_clk_converter_to_ddr4_arsize),
-   .m_axi_arburst   (axi_from_clk_converter_to_ddr4_arburst),
-   .m_axi_arlock    (axi_from_clk_converter_to_ddr4_arlock),
-   .m_axi_arcache   (axi_from_clk_converter_to_ddr4_arcache),
-   .m_axi_arprot    (axi_from_clk_converter_to_ddr4_arprot),
-   .m_axi_arregion  (axi_from_clk_converter_to_ddr4_arregion),
-   .m_axi_arqos     (axi_from_clk_converter_to_ddr4_arqos),
-   .m_axi_arvalid   (axi_from_clk_converter_to_ddr4_arvalid),
-   .m_axi_arready   (axi_from_clk_converter_to_ddr4_arready),
-   .m_axi_rid       (axi_from_clk_converter_to_ddr4_rid),
-   .m_axi_rdata     (axi_from_clk_converter_to_ddr4_rdata),
-   .m_axi_rresp     (axi_from_clk_converter_to_ddr4_rresp),
-   .m_axi_rlast     (axi_from_clk_converter_to_ddr4_rlast),
-   .m_axi_rvalid    (axi_from_clk_converter_to_ddr4_rvalid),
-   .m_axi_rready    (axi_from_clk_converter_to_ddr4_rready)
- );
-
-  dev_mem_ddr4_controller  ddr4_inst (
-    .dbg_clk(),
-    .dbg_bus(),
-
-    .sys_rst(~pcie_rstn_int),
-    .c0_sys_clk_p(c0_sys_clk_p),
-    .c0_sys_clk_n(c0_sys_clk_n),
-
-    .c0_init_calib_complete(c0_init_calib_complete),
-
-    .c0_ddr4_ui_clk(c0_ddr4_ui_clk),
-    .c0_ddr4_ui_clk_sync_rst(c0_ddr4_ui_clk_sync_rst),
-
-    .c0_ddr4_aresetn(pcie_rstn_int),
-    .c0_ddr4_adr(c0_ddr4_adr),
-    .c0_ddr4_ba(c0_ddr4_ba),
-    .c0_ddr4_cke(c0_ddr4_cke),
-    .c0_ddr4_cs_n(c0_ddr4_cs_n),
-    .c0_ddr4_dq(c0_ddr4_dq),
-    .c0_ddr4_dqs_c(c0_ddr4_dqs_c),
-    .c0_ddr4_dqs_t(c0_ddr4_dqs_t),
-    .c0_ddr4_bg(c0_ddr4_bg),
-    .c0_ddr4_parity(c0_ddr4_parity),
-    .c0_ddr4_odt(c0_ddr4_odt),
-    .c0_ddr4_reset_n(c0_ddr4_reset_n),
-    .c0_ddr4_act_n(c0_ddr4_act_n),
-    .c0_ddr4_ck_c(c0_ddr4_ck_c),
-    .c0_ddr4_ck_t(c0_ddr4_ck_t),
-
-    .c0_ddr4_s_axi_ctrl_wdata(32'b0),
-    .c0_ddr4_s_axi_ctrl_bready(1'b0),
-    .c0_ddr4_s_axi_ctrl_arvalid(1'b0),
-    .c0_ddr4_s_axi_ctrl_araddr(32'b0),
-    .c0_ddr4_s_axi_ctrl_rready(1'b0),
-    .c0_ddr4_s_axi_ctrl_wvalid(1'b0),
-    .c0_ddr4_s_axi_ctrl_awvalid(1'b0),
-    .c0_ddr4_s_axi_ctrl_awaddr(32'b0),
-
-    .c0_ddr4_s_axi_awid(axi_from_clk_converter_to_ddr4_awid),
-    .c0_ddr4_s_axi_awaddr(axi_from_clk_converter_to_ddr4_awaddr),
-    .c0_ddr4_s_axi_awlen(axi_from_clk_converter_to_ddr4_awlen),
-    .c0_ddr4_s_axi_awsize(axi_from_clk_converter_to_ddr4_awsize),
-    .c0_ddr4_s_axi_awburst(axi_from_clk_converter_to_ddr4_awburst),
-    .c0_ddr4_s_axi_awlock(1'b0),
-    .c0_ddr4_s_axi_awcache(4'b0),
-    .c0_ddr4_s_axi_awprot(3'b0),
-    .c0_ddr4_s_axi_awqos(4'b0),
-    .c0_ddr4_s_axi_awvalid(axi_from_clk_converter_to_ddr4_awvalid),
-    .c0_ddr4_s_axi_awready(axi_from_clk_converter_to_ddr4_awready),
-    .c0_ddr4_s_axi_wdata(axi_from_clk_converter_to_ddr4_wdata),
-    .c0_ddr4_s_axi_wstrb(axi_from_clk_converter_to_ddr4_wstrb),
-    .c0_ddr4_s_axi_wlast(axi_from_clk_converter_to_ddr4_wlast),
-    .c0_ddr4_s_axi_wvalid(axi_from_clk_converter_to_ddr4_wvalid),
-    .c0_ddr4_s_axi_wready(axi_from_clk_converter_to_ddr4_wready),
-    .c0_ddr4_s_axi_bready(axi_from_clk_converter_to_ddr4_bready),
-    .c0_ddr4_s_axi_bid(axi_from_clk_converter_to_ddr4_bid),
-    .c0_ddr4_s_axi_bresp(axi_from_clk_converter_to_ddr4_bresp),
-    .c0_ddr4_s_axi_bvalid(axi_from_clk_converter_to_ddr4_bvalid),
-    .c0_ddr4_s_axi_arid(axi_from_clk_converter_to_ddr4_arid),
-    .c0_ddr4_s_axi_araddr(axi_from_clk_converter_to_ddr4_araddr),
-    .c0_ddr4_s_axi_arlen(axi_from_clk_converter_to_ddr4_arlen),
-    .c0_ddr4_s_axi_arsize(axi_from_clk_converter_to_ddr4_arsize),
-    .c0_ddr4_s_axi_arburst(axi_from_clk_converter_to_ddr4_arburst),
-    .c0_ddr4_s_axi_arlock(1'b0),
-    .c0_ddr4_s_axi_arcache(4'b0),
-    .c0_ddr4_s_axi_arprot(3'b0),
-    .c0_ddr4_s_axi_arqos(4'b0),
-    .c0_ddr4_s_axi_arvalid(axi_from_clk_converter_to_ddr4_arvalid),
-    .c0_ddr4_s_axi_arready(axi_from_clk_converter_to_ddr4_arready),
-    .c0_ddr4_s_axi_rready(axi_from_clk_converter_to_ddr4_rready),
-    .c0_ddr4_s_axi_rlast(axi_from_clk_converter_to_ddr4_rlast),
-    .c0_ddr4_s_axi_rvalid(axi_from_clk_converter_to_ddr4_rvalid),
-    .c0_ddr4_s_axi_rresp(axi_from_clk_converter_to_ddr4_rresp),
-    .c0_ddr4_s_axi_rid(axi_from_clk_converter_to_ddr4_rid),
-    .c0_ddr4_s_axi_rdata(axi_from_clk_converter_to_ddr4_rdata)
-  );
 `endif
 
   // User logic boxes
@@ -2508,33 +2394,8 @@ hbm_bd_wrapper hbm_inst (
     .s_axil_rresp                     (axil_box0_rresp),
     .s_axil_rready                    (axil_box0_rready),
 
-    .s_axis_qdma_h2c_tvalid           (axis_qdma_h2c_tvalid),
-    .s_axis_qdma_h2c_tdata            (axis_qdma_h2c_tdata),
-    .s_axis_qdma_h2c_tkeep            (axis_qdma_h2c_tkeep),
-    .s_axis_qdma_h2c_tlast            (axis_qdma_h2c_tlast),
-    .s_axis_qdma_h2c_tuser_size       (axis_qdma_h2c_tuser_size),
-    .s_axis_qdma_h2c_tuser_src        (axis_qdma_h2c_tuser_src),
-    .s_axis_qdma_h2c_tuser_dst        (axis_qdma_h2c_tuser_dst),
-    .s_axis_qdma_h2c_tready           (axis_qdma_h2c_tready),
 
-    .m_axis_qdma_c2h_tvalid           (axis_qdma_c2h_tvalid),
-    .m_axis_qdma_c2h_tdata            (axis_qdma_c2h_tdata),
-    .m_axis_qdma_c2h_tkeep            (axis_qdma_c2h_tkeep),
-    .m_axis_qdma_c2h_tlast            (axis_qdma_c2h_tlast),
-    .m_axis_qdma_c2h_tuser_size       (axis_qdma_c2h_tuser_size),
-    .m_axis_qdma_c2h_tuser_src        (axis_qdma_c2h_tuser_src),
-    .m_axis_qdma_c2h_tuser_dst        (axis_qdma_c2h_tuser_dst),
-    .m_axis_qdma_c2h_tready           (axis_qdma_c2h_tready),
-
-    .m_axis_adap_tx_250mhz_tvalid     (axis_adap_tx_250mhz_tvalid),
-    .m_axis_adap_tx_250mhz_tdata      (axis_adap_tx_250mhz_tdata),
-    .m_axis_adap_tx_250mhz_tkeep      (axis_adap_tx_250mhz_tkeep),
-    .m_axis_adap_tx_250mhz_tlast      (axis_adap_tx_250mhz_tlast),
-    .m_axis_adap_tx_250mhz_tuser_size (axis_adap_tx_250mhz_tuser_size),
-    .m_axis_adap_tx_250mhz_tuser_src  (axis_adap_tx_250mhz_tuser_src),
-    .m_axis_adap_tx_250mhz_tuser_dst  (axis_adap_tx_250mhz_tuser_dst),
-    .m_axis_adap_tx_250mhz_tready     (axis_adap_tx_250mhz_tready),
-
+    // From CMAC ADAPTER RX (ALL packets)
     .s_axis_adap_rx_250mhz_tvalid     (axis_adap_rx_250mhz_tvalid),
     .s_axis_adap_rx_250mhz_tdata      (axis_adap_rx_250mhz_tdata),
     .s_axis_adap_rx_250mhz_tkeep      (axis_adap_rx_250mhz_tkeep),
@@ -2544,26 +2405,39 @@ hbm_bd_wrapper hbm_inst (
     .s_axis_adap_rx_250mhz_tuser_dst  (axis_adap_rx_250mhz_tuser_dst),
     .s_axis_adap_rx_250mhz_tready     (axis_adap_rx_250mhz_tready),
 
-    // RoCEv2 packets from user logic box to rdma
+    // To QDMA RX (NON-ROCE packets)
+    .m_axis_qdma_c2h_tvalid           (axis_qdma_c2h_tvalid),
+    .m_axis_qdma_c2h_tdata            (axis_qdma_c2h_tdata),
+    .m_axis_qdma_c2h_tkeep            (axis_qdma_c2h_tkeep),
+    .m_axis_qdma_c2h_tlast            (axis_qdma_c2h_tlast),
+    .m_axis_qdma_c2h_tuser_size       (axis_qdma_c2h_tuser_size),
+    .m_axis_qdma_c2h_tuser_src        (axis_qdma_c2h_tuser_src),
+    .m_axis_qdma_c2h_tuser_dst        (axis_qdma_c2h_tuser_dst),
+    .m_axis_qdma_c2h_tready           (axis_qdma_c2h_tready),
+
+    // To RDMA CORE RX (ROCE packets)
     .m_axis_user2rdma_roce_from_cmac_rx_tvalid (cmac2rdma_roce_axis_tvalid),
     .m_axis_user2rdma_roce_from_cmac_rx_tdata  (cmac2rdma_roce_axis_tdata),
     .m_axis_user2rdma_roce_from_cmac_rx_tkeep  (cmac2rdma_roce_axis_tkeep),
     .m_axis_user2rdma_roce_from_cmac_rx_tlast  (cmac2rdma_roce_axis_tlast),
     .m_axis_user2rdma_roce_from_cmac_rx_tready (cmac2rdma_roce_axis_tready),
 
-    // packets from rdma to user logic
-    .s_axis_rdma2user_to_cmac_tx_tvalid        (rdma2cmac_axis_tvalid),
-    .s_axis_rdma2user_to_cmac_tx_tdata         (rdma2cmac_axis_tdata),
-    .s_axis_rdma2user_to_cmac_tx_tkeep         (rdma2cmac_axis_tkeep),
-    .s_axis_rdma2user_to_cmac_tx_tlast         (rdma2cmac_axis_tlast),
-    .s_axis_rdma2user_to_cmac_tx_tready        (rdma2cmac_axis_tready),
+    // From RDMA CORE TX MERGER (ALL packets)
+    .s_axis_merged_tx_tvalid                   (rdma_merged_tx_axis_tvalid),
+    .s_axis_merged_tx_tdata                    (rdma_merged_tx_axis_tdata),
+    .s_axis_merged_tx_tkeep                    (rdma_merged_tx_axis_tkeep),
+    .s_axis_merged_tx_tlast                    (rdma_merged_tx_axis_tlast),
+    .s_axis_merged_tx_tready                   (rdma_merged_tx_axis_tready),
 
-    // packets from user logic to rdma
-    .m_axis_user2rdma_from_qdma_tx_tvalid      (qdma2rdma_non_roce_axis_tvalid),
-    .m_axis_user2rdma_from_qdma_tx_tdata       (qdma2rdma_non_roce_axis_tdata),
-    .m_axis_user2rdma_from_qdma_tx_tkeep       (qdma2rdma_non_roce_axis_tkeep),
-    .m_axis_user2rdma_from_qdma_tx_tlast       (qdma2rdma_non_roce_axis_tlast),
-    .m_axis_user2rdma_from_qdma_tx_tready      (qdma2rdma_non_roce_axis_tready),
+    // To CMAC ADAPTER TX (ALL packets)
+    .m_axis_adap_tx_250mhz_tvalid     (axis_adap_tx_250mhz_tvalid),
+    .m_axis_adap_tx_250mhz_tdata      (axis_adap_tx_250mhz_tdata),
+    .m_axis_adap_tx_250mhz_tkeep      (axis_adap_tx_250mhz_tkeep),
+    .m_axis_adap_tx_250mhz_tlast      (axis_adap_tx_250mhz_tlast),
+    .m_axis_adap_tx_250mhz_tuser_size (axis_adap_tx_250mhz_tuser_size),
+    .m_axis_adap_tx_250mhz_tuser_src  (axis_adap_tx_250mhz_tuser_src),
+    .m_axis_adap_tx_250mhz_tuser_dst  (axis_adap_tx_250mhz_tuser_dst),
+    .m_axis_adap_tx_250mhz_tready     (axis_adap_tx_250mhz_tready),
 
     // ieth or immdt data from rdma packets
     .s_axis_rdma2user_ieth_immdt_tdata         (rdma2user_ieth_immdt_axis_tdata),
@@ -2596,43 +2470,7 @@ hbm_bd_wrapper hbm_inst (
     .s_rx_pkt_hndler_o_rq_db_rdy         (rx_pkt_hndler_i_rq_db_rdy),
 
     // AXI interface from the Compute Logic
-    .m_axi_compute_logic_awid            (axi_compute_logic_awid),
-    .m_axi_compute_logic_awaddr          (axi_compute_logic_awaddr),
-    .m_axi_compute_logic_awqos           (axi_compute_logic_awqos),
-    .m_axi_compute_logic_awlen           (axi_compute_logic_awlen),
-    .m_axi_compute_logic_awsize          (axi_compute_logic_awsize),
-    .m_axi_compute_logic_awburst         (axi_compute_logic_awburst),
-    .m_axi_compute_logic_awcache         (axi_compute_logic_awcache),
-    .m_axi_compute_logic_awprot          (axi_compute_logic_awprot),
-    .m_axi_compute_logic_awvalid         (axi_compute_logic_awvalid),
-    .m_axi_compute_logic_awready         (axi_compute_logic_awready),
-    .m_axi_compute_logic_wdata           (axi_compute_logic_wdata),
-    .m_axi_compute_logic_wstrb           (axi_compute_logic_wstrb),
-    .m_axi_compute_logic_wlast           (axi_compute_logic_wlast),
-    .m_axi_compute_logic_wvalid          (axi_compute_logic_wvalid),
-    .m_axi_compute_logic_wready          (axi_compute_logic_wready),
-    .m_axi_compute_logic_awlock          (axi_compute_logic_awlock),
-    .m_axi_compute_logic_bid             (axi_compute_logic_bid),
-    .m_axi_compute_logic_bresp           (axi_compute_logic_bresp),
-    .m_axi_compute_logic_bvalid          (axi_compute_logic_bvalid),
-    .m_axi_compute_logic_bready          (axi_compute_logic_bready),
-    .m_axi_compute_logic_arid            (axi_compute_logic_arid),
-    .m_axi_compute_logic_araddr          (axi_compute_logic_araddr),
-    .m_axi_compute_logic_arlen           (axi_compute_logic_arlen),
-    .m_axi_compute_logic_arsize          (axi_compute_logic_arsize),
-    .m_axi_compute_logic_arburst         (axi_compute_logic_arburst),
-    .m_axi_compute_logic_arcache         (axi_compute_logic_arcache),
-    .m_axi_compute_logic_arprot          (axi_compute_logic_arprot),
-    .m_axi_compute_logic_arvalid         (axi_compute_logic_arvalid),
-    .m_axi_compute_logic_arready         (axi_compute_logic_arready),
-    .m_axi_compute_logic_rid             (axi_compute_logic_rid),
-    .m_axi_compute_logic_rdata           (axi_compute_logic_rdata),
-    .m_axi_compute_logic_rresp           (axi_compute_logic_rresp),
-    .m_axi_compute_logic_rlast           (axi_compute_logic_rlast),
-    .m_axi_compute_logic_rvalid          (axi_compute_logic_rvalid),
-    .m_axi_compute_logic_rready          (axi_compute_logic_rready),
-    .m_axi_compute_logic_arlock          (axi_compute_logic_arlock),
-    .m_axi_compute_logic_arqos           (axi_compute_logic_arqos),
+    .m_axi_dram   (axim_dpa_to_dram),
 
     .mod_rstn     (user_250mhz_rstn),
     .mod_rst_done (user_250mhz_rst_done),
