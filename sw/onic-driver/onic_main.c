@@ -1329,6 +1329,20 @@ extern void onic_set_ethtool_ops(struct net_device *netdev);
  * with Vendor ID and Device ID listed in the in onic_pci_ids table.
  * From this function netdevice and device initialization are done
  */
+/* desc_mem survives a driver reload: clear every DPA lane window (mailbox go flag, ring tags) */
+static void onic_dpa_clear_desc(struct onic_priv *xpriv)
+{
+  int i;
+  u32 off;
+
+  for (i = 0; i < DPA_N_LANES; i++) {
+    for (off = 0; off < DPA_LANE_SIZE; off += 4)
+      writel(0, xpriv->bar_base + DPA_LANE_OFFSET(i) + off);
+    /* flush: the read returns after the posted writes */
+    (void)readl(xpriv->bar_base + DPA_LANE_OFFSET(i) + DPA_LANE_SIZE - 4);
+  }
+}
+
 static int onic_pci_probe(struct pci_dev *pdev,
         const struct pci_device_id *pci_dev_id)
 {
@@ -1440,6 +1454,8 @@ static int onic_pci_probe(struct pci_dev *pdev,
     ret = -EIO;
     goto close_qdma_device;
   }
+
+  onic_dpa_clear_desc(xpriv);
 
   xpriv->onic_cdev_ptr = (struct onic_cdev*) kzalloc(sizeof(struct onic_cdev)+strlen(ONIC_CDEV_CLASS_NAME)+5,
                    GFP_KERNEL);

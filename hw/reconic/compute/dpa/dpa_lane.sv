@@ -10,7 +10,8 @@
 
 module dpa_lane
   import axi_pkg::*;
-  import dpa_pkg::*; 
+  import dpa_pkg::*;
+  import metadata_pkg::*;
 # (
   parameter AXIL_ADDR_WIDTH  = 12,
   parameter AXIL_DATA_WIDTH  = 32,
@@ -24,6 +25,28 @@ module dpa_lane
   AXI_LITE.Slave     s_axil_ctrl,   
    // master AXI interface for device memory access
   AXI_BUS.Master     m_axim_dram,
+
+  // packet stream from the RX router (axis_aclk)
+  input  logic                       s_axis_rx_tvalid,
+  input  logic [AXIS_DATA_WIDTH-1:0] s_axis_rx_tdata,
+  input  logic [AXIS_KEEP_WIDTH-1:0] s_axis_rx_tkeep,
+  input  logic                       s_axis_rx_tlast,
+  output logic                       s_axis_rx_tready,
+
+  input  st_metadata                 metadata_in,
+  input  logic                       metadata_in_valid,
+  output logic                       metadata_in_ready,
+
+  // packet stream to the TX arbiter (axis_aclk)
+  output logic                       m_axis_tx_tvalid,
+  output logic [AXIS_DATA_WIDTH-1:0] m_axis_tx_tdata,
+  output logic [AXIS_KEEP_WIDTH-1:0] m_axis_tx_tkeep,
+  output logic                       m_axis_tx_tlast,
+  output logic [15:0]                m_axis_tx_tuser_size,
+  input  logic                       m_axis_tx_tready,
+
+  // cache_pu_rstn[0] released (consumed by the RX router)
+  output logic                       lane_rst_done,
  
   input          axil_aclk,
   input          axil_rstn,
@@ -101,7 +124,7 @@ assign cache_aclk = axis_aclk;
 AXI_BUS #(
   .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
   .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
-  .AXI_ID_WIDTH   (cache_ss_pkg::IdWidth),
+  .AXI_ID_WIDTH   (dpa_pkg::DramIdWidth),
   .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
 ) axim_dpa_to_dram[dpa_pkg::DRAM_CH_NUMBER-1:0]();
 
@@ -114,7 +137,7 @@ axi_modify_address_intf #(
   .AXI_SLV_PORT_ADDR_WIDTH ( cache_ss_pkg::AddrWidth  ),
   .AXI_MST_PORT_ADDR_WIDTH ( 64                       ),
   .AXI_DATA_WIDTH          ( cache_ss_pkg::DataWidth  ),
-  .AXI_ID_WIDTH            ( cache_ss_pkg::IdWidth    ),
+  .AXI_ID_WIDTH            ( dpa_pkg::DramIdWidth     ),
   .AXI_USER_WIDTH          ( cache_ss_pkg::UserWidth  )
 ) i_dram_remap (
   .slv           ( axim_dpa_to_dram[0] ),
@@ -169,16 +192,17 @@ compute_engine_snitch compute_engine_instance (
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 // One 4 KB descriptor memory shared by the host (register control) and every
-// CE. desc_mux prepends its slave-port index to the ID, so its master port is
+// core. desc_mux prepends its slave-port index to the ID, so its master port is
 // dpa_pkg::desc_bram_id_width wide. desc_mem is built with that same ID
 // width: dropping the port-select bits misroutes B/R responses between the
 // masters.
 
 localparam int unsigned DESC_MEM_ADDR_WIDTH = dpa_pkg::DESC_MEM_ADDR_WIDTH; // 4 KB
-localparam int unsigned DESC_MUX_SLV_PORTS  = dpa_pkg::DRAM_CH_NUMBER + 1; // CEs + host
-localparam int unsigned DESC_MUX_HOST_PORT  = dpa_pkg::DRAM_CH_NUMBER;
+localparam int unsigned DESC_MUX_SLV_PORTS  = dpa_pkg::DESC_MUX_SLV_PORTS; // CEs + host + PW + PR
+localparam int unsigned DESC_MUX_HOST_PORT  = dpa_pkg::DESC_PORT_HOST;
 
-// desc_mux slave ports: [DRAM_CH_NUMBER-1:0] CEs, [DESC_MUX_HOST_PORT] host
+// desc_mux slave ports: [DRAM_CH_NUMBER-1:0] CEs, [DESC_PORT_HOST] host,
+// [DESC_PORT_PW] packet writer (dm_control), [DESC_PORT_PR] packet reader
 AXI_BUS #(
     .AXI_ADDR_WIDTH ( dpa_pkg::ce_AddrWidth       ),
     .AXI_DATA_WIDTH ( dpa_pkg::ce_DataWidth       ),
@@ -224,7 +248,25 @@ axi_cdc_intf #(
 // truncated back on B/R: the mux returns the ID it was given, so nothing is lost
 `AXI_ASSIGN(axi_cdc2mux_desc[DESC_MUX_HOST_PORT], axi_ctrl_cdc2mem)
 
-// host + CEs -> descriptor memory access mux
+// packet writer / packet reader descriptor masters
+AXI_BUS #(
+    .AXI_ADDR_WIDTH ( dpa_pkg::ce_AddrWidth       ),
+    .AXI_DATA_WIDTH ( dpa_pkg::ce_DataWidth       ),
+    .AXI_ID_WIDTH   ( dpa_pkg::ce_IdWidthToUncore ),
+    .AXI_USER_WIDTH ( dpa_pkg::ce_UserWidth       )
+) axim_pw_to_desc ();
+
+AXI_BUS #(
+    .AXI_ADDR_WIDTH ( dpa_pkg::ce_AddrWidth       ),
+    .AXI_DATA_WIDTH ( dpa_pkg::ce_DataWidth       ),
+    .AXI_ID_WIDTH   ( dpa_pkg::ce_IdWidthToUncore ),
+    .AXI_USER_WIDTH ( dpa_pkg::ce_UserWidth       )
+) axim_pr_to_desc ();
+
+`AXI_ASSIGN(axi_cdc2mux_desc[dpa_pkg::DESC_PORT_PW], axim_pw_to_desc)
+`AXI_ASSIGN(axi_cdc2mux_desc[dpa_pkg::DESC_PORT_PR], axim_pr_to_desc)
+
+// host + CEs + PW + PR -> descriptor memory access mux
 
 AXI_BUS #(
     .AXI_ADDR_WIDTH ( dpa_pkg::ce_AddrWidth       ),
@@ -258,12 +300,19 @@ rtl_bram #(
     .ADDR_WIDTH       ( dpa_pkg::ce_AddrWidth       ),
     .CACHE_ADDR_WIDTH ( DESC_MEM_ADDR_WIDTH         ),
     .DATA_WIDTH       ( dpa_pkg::ce_DataWidth       ),
-    .ID_WIDTH         ( dpa_pkg::desc_bram_id_width )
+    .ID_WIDTH         ( dpa_pkg::desc_bram_id_width ),
+    // the mailbox (words 0..15) is zeroed after every lane reset: a stale GO must not boot the CE (C6/D23)
+    .CLR_WORDS        ( dpa_pkg::DESC_MBOX_BYTES / (dpa_pkg::ce_DataWidth / 8) )
 ) desc_mem (
     .aclk    ( desc_mem_clk     ),
     .aresetn ( desc_mem_reset_n ),
     .slv     ( axi_cdc2desc_mem )
 );
+
+`ifndef SYNTHESIS
+// the cleared words of desc_mem start at word 0
+initial assert (dpa_pkg::DESC_MBOX_OFFSET == 0) else $error("dpa_lane: desc_mem clear assumes DESC_MBOX_OFFSET == 0");
+`endif
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
 //  CACHE SUBSYSTEM AND MEMORY ACCESS
@@ -345,32 +394,282 @@ for (genvar i = 0; i < dpa_pkg::DRAM_CH_NUMBER; i++) begin : dw_cache
 end : dw_cache
 
 
+// -----------------------------------------------------------------------------------------------------------------------------------------
+//  PACKET WRITER / PACKET READER
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// PW "cache" kvs_dma bus (S2MM writes and MM2S reads) and "mem" kvs_dma bus, each behind a register slice
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (cache_ss_pkg::IdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) axim_pw_cache_raw (), axim_pw_cache ();
+
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (dpa_pkg::CacheIdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) axim_pw_mem_raw (), axim_pw_mem ();
+
+// MM2S wires between packet_reader and dma_packet_writer (1:1, no buffering)
+logic         mm2s_cmd_tvalid, mm2s_cmd_tready;
+logic [79:0]  mm2s_cmd_tdata;
+logic         mm2s_sts_tvalid, mm2s_sts_tready;
+logic [7:0]   mm2s_sts_tdata;
+logic         mm2s_tvalid, mm2s_tready, mm2s_tlast;
+logic [511:0] mm2s_tdata;
+logic [63:0]  mm2s_tkeep;
+
+// cache invalidation handshake (PW -> cache, same clock)
+logic        pw_invalid_valid, pw_invalid_done;
+logic [31:0] pw_invalid_address_start, pw_invalid_address_end;
+
+// debug counters, left for the ILA (no CSR)
+(* mark_debug = "true" *) logic [31:0] dbg_ack_cnt, dbg_oom_cnt;
+(* mark_debug = "true" *) logic [31:0] dbg_pkt_cnt, dbg_inv_cnt, dbg_err_cnt;
+
+assign lane_rst_done = cache_pu_rstn[0];
+
+dma_packet_writer #(
+  .CACHE_LINE_BYTES ( cache_ss_pkg::CACHE_BLOCK_SIZE ),
+  .RING_BASE        ( dpa_pkg::DESC_RX_RING_BASE     ),
+  .PR_MAX_INFLIGHT  ( dpa_pkg::PR_MAX_INFLIGHT       )
+) pw_inst (
+  .aclk                   ( axis_aclk                ),
+  .arst_n                 ( internal_axis_rstn       ),
+  .cache_arst_n           ( cache_pu_rstn[0]         ),
+
+  .axim_dm_to_mem         ( axim_pw_mem_raw          ),
+  .axim_dm_to_cache       ( axim_pw_cache_raw        ),
+  .axim_pw_to_desc        ( axim_pw_to_desc          ),
+
+  .axis_in_tvalid         ( s_axis_rx_tvalid         ),
+  .axis_in_tdata          ( s_axis_rx_tdata          ),
+  .axis_in_tkeep          ( s_axis_rx_tkeep          ),
+  .axis_in_tlast          ( s_axis_rx_tlast          ),
+  .axis_in_tready         ( s_axis_rx_tready         ),
+
+  .metadata_in            ( metadata_in              ),
+  .metadata_in_valid      ( metadata_in_valid        ),
+  .metadata_in_ready      ( metadata_in_ready        ),
+
+  .s_axis_mm2s_cmd_tvalid ( mm2s_cmd_tvalid          ),
+  .s_axis_mm2s_cmd_tdata  ( mm2s_cmd_tdata           ),
+  .s_axis_mm2s_cmd_tready ( mm2s_cmd_tready          ),
+  .m_axis_mm2s_sts_tvalid ( mm2s_sts_tvalid          ),
+  .m_axis_mm2s_sts_tdata  ( mm2s_sts_tdata           ),
+  .m_axis_mm2s_sts_tready ( mm2s_sts_tready          ),
+  .m_axis_mm2s_tvalid     ( mm2s_tvalid              ),
+  .m_axis_mm2s_tdata      ( mm2s_tdata               ),
+  .m_axis_mm2s_tkeep      ( mm2s_tkeep               ),
+  .m_axis_mm2s_tlast      ( mm2s_tlast               ),
+  .m_axis_mm2s_tready     ( mm2s_tready              ),
+
+  .dbg_ack_cnt            ( dbg_ack_cnt              ),
+  .dbg_oom_cnt            ( dbg_oom_cnt              ),
+
+  .invalid_valid          ( pw_invalid_valid         ),
+  .invalid_address_start  ( pw_invalid_address_start ),
+  .invalid_address_end    ( pw_invalid_address_end   ),
+  .invalid_done           ( pw_invalid_done          )
+);
+
+// PR TX stream -> skid (breaks the combinational mm2s -> TX tready/data path)
+logic                       pr_tx_tvalid, pr_tx_tlast, pr_tx_tready;
+logic [AXIS_DATA_WIDTH-1:0] pr_tx_tdata;
+logic [AXIS_KEEP_WIDTH-1:0] pr_tx_tkeep;
+logic [15:0]                pr_tx_tuser_size;
+
+packet_reader #(
+  .MAX_INFLIGHT     ( dpa_pkg::PR_MAX_INFLIGHT       ),
+  .RING_BASE        ( dpa_pkg::DESC_TX_RING_BASE     ),
+  .CACHE_LINE_BYTES ( cache_ss_pkg::CACHE_BLOCK_SIZE )
+) pr_inst (
+  .clk                    ( axis_aclk                ),
+  .rstn                   ( cache_pu_rstn[0]         ),
+
+  .axim_pr_to_desc        ( axim_pr_to_desc          ),
+
+  .m_axis_mm2s_cmd_tvalid ( mm2s_cmd_tvalid          ),
+  .m_axis_mm2s_cmd_tdata  ( mm2s_cmd_tdata           ),
+  .m_axis_mm2s_cmd_tready ( mm2s_cmd_tready          ),
+  .s_axis_mm2s_sts_tvalid ( mm2s_sts_tvalid          ),
+  .s_axis_mm2s_sts_tdata  ( mm2s_sts_tdata           ),
+  .s_axis_mm2s_sts_tready ( mm2s_sts_tready          ),
+  .s_axis_mm2s_tvalid     ( mm2s_tvalid              ),
+  .s_axis_mm2s_tdata      ( mm2s_tdata               ),
+  .s_axis_mm2s_tkeep      ( mm2s_tkeep               ),
+  .s_axis_mm2s_tlast      ( mm2s_tlast               ),
+  .s_axis_mm2s_tready     ( mm2s_tready              ),
+
+  .m_axis_tx_tvalid       ( pr_tx_tvalid             ),
+  .m_axis_tx_tdata        ( pr_tx_tdata              ),
+  .m_axis_tx_tkeep        ( pr_tx_tkeep              ),
+  .m_axis_tx_tlast        ( pr_tx_tlast              ),
+  .m_axis_tx_tready       ( pr_tx_tready             ),
+  .m_axis_tx_tuser_size   ( pr_tx_tuser_size         ),
+
+  .dbg_pkt_cnt            ( dbg_pkt_cnt              ),
+  .dbg_inv_cnt            ( dbg_inv_cnt              ),
+  .dbg_err_cnt            ( dbg_err_cnt              )
+);
+
+dpa_axis_skid #(
+  .DATA_W ( 512 ),
+  .KEEP_W ( 64  ),
+  .USER_W ( 16  )
+) tx_skid_inst (
+  .aclk          ( axis_aclk            ),
+  .aresetn       ( cache_pu_rstn[0]     ),
+  .s_axis_tvalid ( pr_tx_tvalid         ),
+  .s_axis_tdata  ( pr_tx_tdata          ),
+  .s_axis_tkeep  ( pr_tx_tkeep          ),
+  .s_axis_tlast  ( pr_tx_tlast          ),
+  .s_axis_tuser  ( pr_tx_tuser_size     ),
+  .s_axis_tready ( pr_tx_tready         ),
+  .m_axis_tvalid ( m_axis_tx_tvalid     ),
+  .m_axis_tdata  ( m_axis_tx_tdata      ),
+  .m_axis_tkeep  ( m_axis_tx_tkeep      ),
+  .m_axis_tlast  ( m_axis_tx_tlast      ),
+  .m_axis_tuser  ( m_axis_tx_tuser_size ),
+  .m_axis_tready ( m_axis_tx_tready     )
+);
+
+// register slices on the PW mux inputs (the CE input already has i_ce_dw_cut)
+axi_cut_intf #(
+  .ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .ID_WIDTH   (cache_ss_pkg::IdWidth),
+  .USER_WIDTH (cache_ss_pkg::UserWidth)
+) i_pw_cache_cut (
+  .clk_i  (cache_aclk),
+  .rst_ni (cache_pu_rstn[0]),
+  .in     (axim_pw_cache_raw),
+  .out    (axim_pw_cache)
+);
+
+axi_cut_intf #(
+  .ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .ID_WIDTH   (dpa_pkg::CacheIdWidth),
+  .USER_WIDTH (cache_ss_pkg::UserWidth)
+) i_pw_mem_cut (
+  .clk_i  (cache_aclk),
+  .rst_ni (cache_pu_rstn[0]),
+  .in     (axim_pw_mem_raw),
+  .out    (axim_pw_mem)
+);
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+//  CACHE MUX -> CACHE -> HBM MUX
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// cache_mux slave ports: [0] CE, [1] PW (cache kvs_dma); master ID = CacheIdWidth
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (cache_ss_pkg::IdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) cache_mux_slv [dpa_pkg::CACHE_MUX_SLV_PORTS-1:0]();
+
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (dpa_pkg::CacheIdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) axim_cmux_to_cache [dpa_pkg::DRAM_CH_NUMBER-1:0]();
+
+// hbm_mux slave ports: [0] cache memory port (or bypass), [1] PW mem kvs_dma; master ID = DramIdWidth
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (dpa_pkg::CacheIdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) hbm_mux_slv [dpa_pkg::HBM_MUX_SLV_PORTS-1:0]();
+
+AXI_BUS #(
+  .AXI_ADDR_WIDTH (cache_ss_pkg::AddrWidth),
+  .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
+  .AXI_ID_WIDTH   (dpa_pkg::CacheIdWidth),
+  .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
+) axim_cache_to_hmux [dpa_pkg::DRAM_CH_NUMBER-1:0]();
+
+// PW (and its cut) exist once per lane: DRAM_CH_NUMBER == 1 is asserted below
 for (genvar i = 0; i < dpa_pkg::DRAM_CH_NUMBER; i++) begin : rx_cache
+
+  `AXI_ASSIGN(cache_mux_slv[0], axim_ce_to_cache[i])
+  `AXI_ASSIGN(cache_mux_slv[1], axim_pw_cache)
+
+  axi_mux_intf #(
+    .SLV_AXI_ID_WIDTH (cache_ss_pkg::IdWidth),
+    .MST_AXI_ID_WIDTH (dpa_pkg::CacheIdWidth),
+    .AXI_ADDR_WIDTH   (cache_ss_pkg::AddrWidth),
+    .AXI_DATA_WIDTH   (cache_ss_pkg::DataWidth),
+    .AXI_USER_WIDTH   (cache_ss_pkg::UserWidth),
+    .NO_SLV_PORTS     (dpa_pkg::CACHE_MUX_SLV_PORTS),
+    .MAX_W_TRANS      (1),
+    .FALL_THROUGH     (0),
+    .SPILL_AW (1), .SPILL_W (1), .SPILL_B (1),
+    .SPILL_AR (1), .SPILL_R (1)
+  ) i_cache_mux (
+    .clk_i  (cache_aclk),
+    .rst_ni (cache_pu_rstn[i]),
+    .test_i ('0),
+    .slv    (cache_mux_slv),
+    .mst    (axim_cmux_to_cache[i])
+  );
+
   if (ENABLE_CACHE) begin : gen_cache
     cache_axi_wrapper #(
     .ADDR_WIDTH(cache_ss_pkg::AddrWidth),
     .DATA_WIDTH(cache_ss_pkg::DataWidth),
-    .ID_WIDTH(cache_ss_pkg::IdWidth),
+    .ID_WIDTH(dpa_pkg::CacheIdWidth),
     .CACHE_BLOCK_SIZE(cache_ss_pkg::CACHE_BLOCK_SIZE),
     .CACHE_SIZE(cache_ss_pkg::CACHE_SIZE)
   ) cache_axi_wrapper_instance (
     .aclk(cache_aclk),
     .aresetn(cache_pu_rstn[i]),
 
-    .s_axi(axim_ce_to_cache[i]),
+    .s_axi(axim_cmux_to_cache[i]),
 
-    .m_axi_mem(axim_dpa_to_dram[i]),
+    .m_axi_mem(axim_cache_to_hmux[i]),
 
-    .invalid_valid        ('0),
-    .invalid_address_start('0),
-    .invalid_address_end  ('0),
-    .invalid_done         ()
+    .invalid_valid        (pw_invalid_valid),
+    .invalid_address_start(pw_invalid_address_start),
+    .invalid_address_end  (pw_invalid_address_end),
+    .invalid_done         (pw_invalid_done)
   );
   end : gen_cache
   else begin : gen_no_cache
-    // cache bypassed: upsized CE bus goes to DRAM (same bus params)
-    `AXI_ASSIGN(axim_dpa_to_dram[i], axim_ce_to_cache[i])
+    // cache bypassed: cache_mux output goes straight to the hbm_mux; no cache to invalidate
+    `AXI_ASSIGN(axim_cache_to_hmux[i], axim_cmux_to_cache[i])
+    assign pw_invalid_done = pw_invalid_valid;
   end : gen_no_cache
+
+  `AXI_ASSIGN(hbm_mux_slv[0], axim_cache_to_hmux[i])
+  `AXI_ASSIGN(hbm_mux_slv[1], axim_pw_mem)
+
+  axi_mux_intf #(
+    .SLV_AXI_ID_WIDTH (dpa_pkg::CacheIdWidth),
+    .MST_AXI_ID_WIDTH (dpa_pkg::DramIdWidth),
+    .AXI_ADDR_WIDTH   (cache_ss_pkg::AddrWidth),
+    .AXI_DATA_WIDTH   (cache_ss_pkg::DataWidth),
+    .AXI_USER_WIDTH   (cache_ss_pkg::UserWidth),
+    .NO_SLV_PORTS     (dpa_pkg::HBM_MUX_SLV_PORTS),
+    .MAX_W_TRANS      (1),
+    .FALL_THROUGH     (0),
+    .SPILL_AW (1), .SPILL_W (1), .SPILL_B (1),
+    .SPILL_AR (1), .SPILL_R (1)
+  ) i_hbm_mux (
+    .clk_i  (cache_aclk),
+    .rst_ni (cache_pu_rstn[i]),
+    .test_i ('0),
+    .slv    (hbm_mux_slv),
+    .mst    (axim_dpa_to_dram[i])
+  );
+
 end: rx_cache
 
 rstgen i_rstgen_cache (
@@ -400,11 +699,31 @@ initial begin
     else $fatal(1, "cache_ss_pkg::IdWidth (%0d) must equal dpa_pkg::ce_IdWidthToUncore (%0d)", cache_ss_pkg::IdWidth, dpa_pkg::ce_IdWidthToUncore);
 end
 
-// m_axi_dram ID ports are 5 bits (dev_mem_3to1_axi_crossbar ID_WIDTH); the
-// DRAM bus ID is zero-extended onto them, so it must not be wider
+// ID chain: CE/PW (3) -> cache_mux (+1) -> cache -> hbm_mux (+1) -> m_axim_dram
 initial begin
-  assert (cache_ss_pkg::IdWidth <= 5)
-    else $fatal(1, "cache_ss_pkg::IdWidth (%0d) exceeds the m_axi_dram ID width (5)", cache_ss_pkg::IdWidth);
+  assert (dpa_pkg::CacheIdWidth == cache_ss_pkg::IdWidth + $clog2(2))
+    else $fatal(1, "dpa_pkg::CacheIdWidth (%0d) must be cache_ss_pkg::IdWidth (%0d) + 1", dpa_pkg::CacheIdWidth, cache_ss_pkg::IdWidth);
+  assert (dpa_pkg::DramIdWidth == dpa_pkg::CacheIdWidth + $clog2(2))
+    else $fatal(1, "dpa_pkg::DramIdWidth (%0d) must be dpa_pkg::CacheIdWidth (%0d) + 1", dpa_pkg::DramIdWidth, dpa_pkg::CacheIdWidth);
+end
+
+// m_axi_dram ID ports are 5 bits (dev_mem_3to1_axi_crossbar ID_WIDTH); multi-core
+// lanes need an axi_id_remap in front of the shell
+initial begin
+  assert (dpa_pkg::DramIdWidth <= 5)
+    else $fatal(1, "dpa_pkg::DramIdWidth (%0d) exceeds the m_axi_dram ID width (5): multi-core lanes need an axi_id_remap", dpa_pkg::DramIdWidth);
+end
+
+// the kvs_dma / cache address width is the CE address width (32 bit)
+initial begin
+  assert (cache_ss_pkg::AddrWidth == kvs_pkg::MEM_ADDR_WIDTH)
+    else $fatal(1, "cache_ss_pkg::AddrWidth (%0d) must equal kvs_pkg::MEM_ADDR_WIDTH (%0d)", cache_ss_pkg::AddrWidth, kvs_pkg::MEM_ADDR_WIDTH);
+end
+
+// packet_writer, packet_reader and kvs_dma are 512 bit
+initial begin
+  assert (AXIS_DATA_WIDTH == 512 && AXIS_KEEP_WIDTH == 64)
+    else $fatal(1, "dpa_lane: AXIS_DATA_WIDTH=%0d / AXIS_KEEP_WIDTH=%0d, must be 512 / 64", AXIS_DATA_WIDTH, AXIS_KEEP_WIDTH);
 end
 
 // LANE_ID picks the lane's 2 GB HBM block: only the first stack (4 blocks) is used for now

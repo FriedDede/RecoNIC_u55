@@ -164,49 +164,25 @@ logic                                     pc_in_metadata_valid;
 (* mark_debug = "true" *) pc_metadata_t   pc_out_metadata;
 (* mark_debug = "true" *) logic           pc_out_metadata_valid;
 
+(* mark_debug = "true" *) logic [63:0] axis_clk_latency_timer;
+(* mark_debug = "true" *) logic [63:0] axil_clk_latency_timer;
+
 logic   [1:0] pkt_filter_err;
 logic   [1:0] packet_filter_err;   // pkt_filter_err @ axil_aclk
 logic         roce_pkt_recved;
 logic         non_roce_pkt_recved;
 
-// Register control
-// fatal_err[1]: RDMA FIFO in packet_filter overflowed
-// fatal_err[0]: non-RDMA FIFO in packet_filter overflowed
-rn_reg_control #(
-  .AXIL_ADDR_WIDTH(AXIL_REG_ADDR_WIDTH),
-  .AXIL_DATA_WIDTH(AXIL_DATA_WIDTH)
-) rn_reg_control_inst (
-  .s_axil_reg_awvalid(s_axil_reg_awvalid),
-  .s_axil_reg_awaddr (s_axil_reg_awaddr[AXIL_REG_ADDR_WIDTH-1:0]),
-  .s_axil_reg_awready(s_axil_reg_awready),
-  .s_axil_reg_wvalid (s_axil_reg_wvalid ),
-  .s_axil_reg_wdata  (s_axil_reg_wdata  ),
-  .s_axil_reg_wready (s_axil_reg_wready ),
-  .s_axil_reg_bvalid (s_axil_reg_bvalid ),
-  .s_axil_reg_bresp  (s_axil_reg_bresp  ),
-  .s_axil_reg_bready (s_axil_reg_bready ),
-  .s_axil_reg_arvalid(s_axil_reg_arvalid),
-  .s_axil_reg_araddr (s_axil_reg_araddr[AXIL_REG_ADDR_WIDTH-1:0]),
-  .s_axil_reg_arready(s_axil_reg_arready),
-  .s_axil_reg_rvalid (s_axil_reg_rvalid ),
-  .s_axil_reg_rdata  (s_axil_reg_rdata  ),
-  .s_axil_reg_rresp  (s_axil_reg_rresp  ),
-  .s_axil_reg_rready (s_axil_reg_rready ),
 
-  .roce_pkt_recved    (roce_pkt_recved),
-  .non_roce_pkt_recved(non_roce_pkt_recved),
-  .fatal_err          ({30'd0, packet_filter_err}),
-
-  .axil_aclk (axil_aclk),
-  .axil_arstn(axil_rstn)
-);
-
-// Menshen RMT pipeline on the RX path (currently a passthrough).
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// RX
+// -----------------------------------------------------------------------------------------------------------------------------------------
+    
+// Menshen RMT pipeline
 menshen_wrapper #(
   .AXIS_DATA_WIDTH(AXIS_DATA_WIDTH),
   .AXIS_KEEP_WIDTH(AXIS_KEEP_WIDTH),
   .AXIS_USER_WIDTH(AXIS_USER_WIDTH)
-) menshen_inst (
+) i_menshen (
   .s_axis_tvalid     (s_axis_cmac_rx_tvalid),
   .s_axis_tdata      (s_axis_cmac_rx_tdata),
   .s_axis_tkeep      (s_axis_cmac_rx_tkeep),
@@ -231,38 +207,6 @@ menshen_wrapper #(
   .axis_rstn (axis_rstn)
 );
 
-// Compute Logic box
-dpa_wrapper #(
-  .AXIL_ADDR_WIDTH(AXIL_REG_ADDR_WIDTH),
-  .AXIL_DATA_WIDTH(AXIL_DATA_WIDTH),
-  .AXIS_DATA_WIDTH(AXIS_DATA_WIDTH),
-  .AXIS_KEEP_WIDTH(AXIS_KEEP_WIDTH)
-) compute_logic_inst (
-  .s_axil_awvalid(s_axil_cl_reg_awvalid),
-  .s_axil_awaddr (s_axil_cl_reg_awaddr),
-  .s_axil_awready(s_axil_cl_reg_awready),
-  .s_axil_wvalid (s_axil_cl_reg_wvalid),
-  .s_axil_wdata  (s_axil_cl_reg_wdata),
-  .s_axil_wready (s_axil_cl_reg_wready),
-  .s_axil_bvalid (s_axil_cl_reg_bvalid),
-  .s_axil_bresp  (s_axil_cl_reg_bresp),
-  .s_axil_bready (s_axil_cl_reg_bready),
-  .s_axil_arvalid(s_axil_cl_reg_arvalid),
-  .s_axil_araddr (s_axil_cl_reg_araddr),
-  .s_axil_arready(s_axil_cl_reg_arready),
-  .s_axil_rvalid (s_axil_cl_reg_rvalid),
-  .s_axil_rdata  (s_axil_cl_reg_rdata),
-  .s_axil_rresp  (s_axil_cl_reg_rresp),
-  .s_axil_rready (s_axil_cl_reg_rready),
-
-  .m_axi_dram(m_axi_dram),
-
-  .axil_aclk (axil_aclk),
-  .axil_rstn (axil_rstn),
-  .axis_aclk (axis_aclk),
-  .axis_rstn (axis_rstn)
-);
-
 // Metadata is presented with the first beat of each packet
 always_ff @(posedge axis_aclk) begin
   if (!axis_rstn)
@@ -279,8 +223,8 @@ end
 assign pc_in_metadata_valid = rx_tvalid && rx_tready && rx_sop;
 
 // Packet classification: 
-// RoCE -> RDMA RX, 
-// everything else -> QDMA C2H
+// RoCE -> RDMA RX (user2rdma) 
+// everything else -> QDMA C2H (qdma_c2h)
 packet_classification #(
   .METADATA_WIDTH(METADATA_WIDTH)
 ) packet_classification_inst (
@@ -334,6 +278,10 @@ packet_classification #(
   .axil_rstn (axil_rstn)
 );
 
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// TX
+// -----------------------------------------------------------------------------------------------------------------------------------------
+         
 // TX path: passthrough from RDMA/QDMA merge to CMAC
 assign m_axis_cmac_tx_tvalid     = s_axis_merged_tx_tvalid;
 assign m_axis_cmac_tx_tdata      = s_axis_merged_tx_tdata;
@@ -341,6 +289,92 @@ assign m_axis_cmac_tx_tkeep      = s_axis_merged_tx_tkeep;
 assign m_axis_cmac_tx_tlast      = s_axis_merged_tx_tlast;
 assign m_axis_cmac_tx_tuser_size = 16'd0;
 assign s_axis_merged_tx_tready   = m_axis_cmac_tx_tready;
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// DPA
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+dpa_wrapper #(
+  .AXIL_ADDR_WIDTH(AXIL_REG_ADDR_WIDTH),
+  .AXIL_DATA_WIDTH(AXIL_DATA_WIDTH),
+  .AXIS_DATA_WIDTH(AXIS_DATA_WIDTH),
+  .AXIS_KEEP_WIDTH(AXIS_KEEP_WIDTH)
+) i_dpa (
+  .s_axil_awvalid(s_axil_cl_reg_awvalid),
+  .s_axil_awaddr (s_axil_cl_reg_awaddr),
+  .s_axil_awready(s_axil_cl_reg_awready),
+  .s_axil_wvalid (s_axil_cl_reg_wvalid),
+  .s_axil_wdata  (s_axil_cl_reg_wdata),
+  .s_axil_wready (s_axil_cl_reg_wready),
+  .s_axil_bvalid (s_axil_cl_reg_bvalid),
+  .s_axil_bresp  (s_axil_cl_reg_bresp),
+  .s_axil_bready (s_axil_cl_reg_bready),
+  .s_axil_arvalid(s_axil_cl_reg_arvalid),
+  .s_axil_araddr (s_axil_cl_reg_araddr),
+  .s_axil_arready(s_axil_cl_reg_arready),
+  .s_axil_rvalid (s_axil_cl_reg_rvalid),
+  .s_axil_rdata  (s_axil_cl_reg_rdata),
+  .s_axil_rresp  (s_axil_cl_reg_rresp),
+  .s_axil_rready (s_axil_cl_reg_rready),
+
+  .m_axi_dram(m_axi_dram),
+
+  // RX/TX packet paths not connected yet (C1): RX idle, TX drained
+  .s_axis_rx_tvalid    (1'b0),
+  .s_axis_rx_tdata     ('0),
+  .s_axis_rx_tkeep     ('0),
+  .s_axis_rx_tlast     (1'b0),
+  .s_axis_rx_tuser_size('0),
+  .s_axis_rx_tready    (),
+
+  .m_axis_tx_tvalid    (),
+  .m_axis_tx_tdata     (),
+  .m_axis_tx_tkeep     (),
+  .m_axis_tx_tlast     (),
+  .m_axis_tx_tuser_size(),
+  .m_axis_tx_tready    (1'b1),
+
+  .axil_aclk (axil_aclk),
+  .axil_rstn (axil_rstn),
+  .axis_aclk (axis_aclk),
+  .axis_rstn (axis_rstn)
+);
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// DEBUG REGISTERS AND TIMERS
+// -----------------------------------------------------------------------------------------------------------------------------------------
+            
+// Register control
+// fatal_err[1]: RDMA FIFO in packet_filter overflowed
+// fatal_err[0]: non-RDMA FIFO in packet_filter overflowed
+rn_reg_control #(
+  .AXIL_ADDR_WIDTH(AXIL_REG_ADDR_WIDTH),
+  .AXIL_DATA_WIDTH(AXIL_DATA_WIDTH)
+) rn_reg_control_inst (
+  .s_axil_reg_awvalid(s_axil_reg_awvalid),
+  .s_axil_reg_awaddr (s_axil_reg_awaddr[AXIL_REG_ADDR_WIDTH-1:0]),
+  .s_axil_reg_awready(s_axil_reg_awready),
+  .s_axil_reg_wvalid (s_axil_reg_wvalid ),
+  .s_axil_reg_wdata  (s_axil_reg_wdata  ),
+  .s_axil_reg_wready (s_axil_reg_wready ),
+  .s_axil_reg_bvalid (s_axil_reg_bvalid ),
+  .s_axil_reg_bresp  (s_axil_reg_bresp  ),
+  .s_axil_reg_bready (s_axil_reg_bready ),
+  .s_axil_reg_arvalid(s_axil_reg_arvalid),
+  .s_axil_reg_araddr (s_axil_reg_araddr[AXIL_REG_ADDR_WIDTH-1:0]),
+  .s_axil_reg_arready(s_axil_reg_arready),
+  .s_axil_reg_rvalid (s_axil_reg_rvalid ),
+  .s_axil_reg_rdata  (s_axil_reg_rdata  ),
+  .s_axil_reg_rresp  (s_axil_reg_rresp  ),
+  .s_axil_reg_rready (s_axil_reg_rready ),
+
+  .roce_pkt_recved    (roce_pkt_recved),
+  .non_roce_pkt_recved(non_roce_pkt_recved),
+  .fatal_err          ({30'd0, packet_filter_err}),
+
+  .axil_aclk (axil_aclk),
+  .axil_arstn(axil_rstn)
+);
 
 // Convert signals @ axis_aclk to axil_aclk
 xpm_cdc_single #(
@@ -386,8 +420,6 @@ xpm_cdc_array_single #(
                            //  the XPM_CDC_GRAY macro instead.
 );
 
-(* mark_debug = "true" *) logic [63:0] axis_clk_latency_timer;
-(* mark_debug = "true" *) logic [63:0] axil_clk_latency_timer;
 always_ff @(posedge axis_aclk)
 begin
   if(!axis_rstn) begin

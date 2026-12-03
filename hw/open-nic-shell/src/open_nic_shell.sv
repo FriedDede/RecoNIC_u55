@@ -807,7 +807,7 @@ module open_nic_shell #(
   AXI_BUS #(
     .AXI_ADDR_WIDTH (64),
     .AXI_DATA_WIDTH (cache_ss_pkg::DataWidth),
-    .AXI_ID_WIDTH   (cache_ss_pkg::IdWidth),
+    .AXI_ID_WIDTH   (dpa_pkg::DramIdWidth),
     .AXI_USER_WIDTH (cache_ss_pkg::UserWidth)
   ) axim_dpa_to_dram[dpa_pkg::N_LANES-1:0]();
 
@@ -854,174 +854,9 @@ module open_nic_shell #(
   // Unused pairs must have their rst_done signals tied to 1
   assign user_rst_done[29:24] = {6{1'b1}};
 
-  system_config #(
-    .BUILD_TIMESTAMP (BUILD_TIMESTAMP),
-    .NUM_CMAC_PORT   (NUM_CMAC_PORT)
-  ) system_config_inst (
-`ifdef __synthesis__
-    .s_axil_awvalid      (axil_pcie_awvalid),
-    .s_axil_awaddr       (axil_pcie_awaddr),
-    .s_axil_awready      (axil_pcie_awready),
-    .s_axil_wvalid       (axil_pcie_wvalid),
-    .s_axil_wdata        (axil_pcie_wdata),
-    .s_axil_wready       (axil_pcie_wready),
-    .s_axil_bvalid       (axil_pcie_bvalid),
-    .s_axil_bresp        (axil_pcie_bresp),
-    .s_axil_bready       (axil_pcie_bready),
-    .s_axil_arvalid      (axil_pcie_arvalid),
-    .s_axil_araddr       (axil_pcie_araddr),
-    .s_axil_arready      (axil_pcie_arready),
-    .s_axil_rvalid       (axil_pcie_rvalid),
-    .s_axil_rdata        (axil_pcie_rdata),
-    .s_axil_rresp        (axil_pcie_rresp),
-    .s_axil_rready       (axil_pcie_rready),
-`else // !`ifdef __synthesis__
-    .s_axil_awvalid      (s_axil_sim_awvalid),
-    .s_axil_awaddr       (s_axil_sim_awaddr),
-    .s_axil_awready      (s_axil_sim_awready),
-    .s_axil_wvalid       (s_axil_sim_wvalid),
-    .s_axil_wdata        (s_axil_sim_wdata),
-    .s_axil_wready       (s_axil_sim_wready),
-    .s_axil_bvalid       (s_axil_sim_bvalid),
-    .s_axil_bresp        (s_axil_sim_bresp),
-    .s_axil_bready       (s_axil_sim_bready),
-    .s_axil_arvalid      (s_axil_sim_arvalid),
-    .s_axil_araddr       (s_axil_sim_araddr),
-    .s_axil_arready      (s_axil_sim_arready),
-    .s_axil_rvalid       (s_axil_sim_rvalid),
-    .s_axil_rdata        (s_axil_sim_rdata),
-    .s_axil_rresp        (s_axil_sim_rresp),
-    .s_axil_rready       (s_axil_sim_rready),
-`endif
-
-    .m_axil_qdma_awvalid (axil_qdma_awvalid),
-    .m_axil_qdma_awaddr  (axil_qdma_awaddr),
-    .m_axil_qdma_awready (axil_qdma_awready),
-    .m_axil_qdma_wvalid  (axil_qdma_wvalid),
-    .m_axil_qdma_wdata   (axil_qdma_wdata),
-    .m_axil_qdma_wready  (axil_qdma_wready),
-    .m_axil_qdma_bvalid  (axil_qdma_bvalid),
-    .m_axil_qdma_bresp   (axil_qdma_bresp),
-    .m_axil_qdma_bready  (axil_qdma_bready),
-    .m_axil_qdma_arvalid (axil_qdma_arvalid),
-    .m_axil_qdma_araddr  (axil_qdma_araddr),
-    .m_axil_qdma_arready (axil_qdma_arready),
-    .m_axil_qdma_rvalid  (axil_qdma_rvalid),
-    .m_axil_qdma_rdata   (axil_qdma_rdata),
-    .m_axil_qdma_rresp   (axil_qdma_rresp),
-    .m_axil_qdma_rready  (axil_qdma_rready),
-
-    .m_axil_qdma_csr_awaddr (axil_qdma_csr_awaddr),
-    .m_axil_qdma_csr_awvalid(axil_qdma_csr_awvalid),
-    // Only allowed to program axil csr interface when qdma_csr_prog_done is 1'b1
-    .m_axil_qdma_csr_awready(axil_qdma_csr_awready && qdma_csr_prog_done),
-    .m_axil_qdma_csr_wdata  (axil_qdma_csr_wdata),
-    .m_axil_qdma_csr_wvalid (axil_qdma_csr_wvalid),
-    .m_axil_qdma_csr_wready (axil_qdma_csr_wready),
-    .m_axil_qdma_csr_bvalid (axil_qdma_csr_bvalid),
-    .m_axil_qdma_csr_bresp  (axil_qdma_csr_bresp),
-    .m_axil_qdma_csr_bready (axil_qdma_csr_bready),
-    .m_axil_qdma_csr_araddr (axil_qdma_csr_araddr),
-    .m_axil_qdma_csr_arvalid(axil_qdma_csr_arvalid),
-    .m_axil_qdma_csr_arready(axil_qdma_csr_arready),
-    .m_axil_qdma_csr_rdata  (axil_qdma_csr_rdata),
-    .m_axil_qdma_csr_rresp  (axil_qdma_csr_rresp),
-    .m_axil_qdma_csr_rvalid (axil_qdma_csr_rvalid),
-    .m_axil_qdma_csr_rready (axil_qdma_csr_rready),
-
-    .m_axil_adap_awvalid (axil_adap_awvalid),
-    .m_axil_adap_awaddr  (axil_adap_awaddr),
-    .m_axil_adap_awready (axil_adap_awready),
-    .m_axil_adap_wvalid  (axil_adap_wvalid),
-    .m_axil_adap_wdata   (axil_adap_wdata),
-    .m_axil_adap_wready  (axil_adap_wready),
-    .m_axil_adap_bvalid  (axil_adap_bvalid),
-    .m_axil_adap_bresp   (axil_adap_bresp),
-    .m_axil_adap_bready  (axil_adap_bready),
-    .m_axil_adap_arvalid (axil_adap_arvalid),
-    .m_axil_adap_araddr  (axil_adap_araddr),
-    .m_axil_adap_arready (axil_adap_arready),
-    .m_axil_adap_rvalid  (axil_adap_rvalid),
-    .m_axil_adap_rdata   (axil_adap_rdata),
-    .m_axil_adap_rresp   (axil_adap_rresp),
-    .m_axil_adap_rready  (axil_adap_rready),
-
-    .m_axil_cmac_awvalid (axil_cmac_awvalid),
-    .m_axil_cmac_awaddr  (axil_cmac_awaddr),
-    .m_axil_cmac_awready (axil_cmac_awready),
-    .m_axil_cmac_wvalid  (axil_cmac_wvalid),
-    .m_axil_cmac_wdata   (axil_cmac_wdata),
-    .m_axil_cmac_wready  (axil_cmac_wready),
-    .m_axil_cmac_bvalid  (axil_cmac_bvalid),
-    .m_axil_cmac_bresp   (axil_cmac_bresp),
-    .m_axil_cmac_bready  (axil_cmac_bready),
-    .m_axil_cmac_arvalid (axil_cmac_arvalid),
-    .m_axil_cmac_araddr  (axil_cmac_araddr),
-    .m_axil_cmac_arready (axil_cmac_arready),
-    .m_axil_cmac_rvalid  (axil_cmac_rvalid),
-    .m_axil_cmac_rdata   (axil_cmac_rdata),
-    .m_axil_cmac_rresp   (axil_cmac_rresp),
-    .m_axil_cmac_rready  (axil_cmac_rready),
-
-    .m_axil_rdma_awvalid (axil_rdma_awvalid),
-    .m_axil_rdma_awaddr  (axil_rdma_awaddr),
-    .m_axil_rdma_awready (axil_rdma_awready),
-    .m_axil_rdma_wvalid  (axil_rdma_wvalid),
-    .m_axil_rdma_wdata   (axil_rdma_wdata),
-    .m_axil_rdma_wready  (axil_rdma_wready),
-    .m_axil_rdma_bvalid  (axil_rdma_bvalid),
-    .m_axil_rdma_bresp   (axil_rdma_bresp),
-    .m_axil_rdma_bready  (axil_rdma_bready),
-    .m_axil_rdma_arvalid (axil_rdma_arvalid),
-    .m_axil_rdma_araddr  (axil_rdma_araddr),
-    .m_axil_rdma_arready (axil_rdma_arready),
-    .m_axil_rdma_rvalid  (axil_rdma_rvalid),
-    .m_axil_rdma_rdata   (axil_rdma_rdata),
-    .m_axil_rdma_rresp   (axil_rdma_rresp),
-    .m_axil_rdma_rready  (axil_rdma_rready),
-
-    .m_axil_box0_awvalid (axil_box0_awvalid),
-    .m_axil_box0_awaddr  (axil_box0_awaddr),
-    .m_axil_box0_awready (axil_box0_awready),
-    .m_axil_box0_wvalid  (axil_box0_wvalid),
-    .m_axil_box0_wdata   (axil_box0_wdata),
-    .m_axil_box0_wready  (axil_box0_wready),
-    .m_axil_box0_bvalid  (axil_box0_bvalid),
-    .m_axil_box0_bresp   (axil_box0_bresp),
-    .m_axil_box0_bready  (axil_box0_bready),
-    .m_axil_box0_arvalid (axil_box0_arvalid),
-    .m_axil_box0_araddr  (axil_box0_araddr),
-    .m_axil_box0_arready (axil_box0_arready),
-    .m_axil_box0_rvalid  (axil_box0_rvalid),
-    .m_axil_box0_rdata   (axil_box0_rdata),
-    .m_axil_box0_rresp   (axil_box0_rresp),
-    .m_axil_box0_rready  (axil_box0_rready),
-
-    .m_axil_box1_awvalid (axil_box1_awvalid),
-    .m_axil_box1_awaddr  (axil_box1_awaddr),
-    .m_axil_box1_awready (axil_box1_awready),
-    .m_axil_box1_wvalid  (axil_box1_wvalid),
-    .m_axil_box1_wdata   (axil_box1_wdata),
-    .m_axil_box1_wready  (axil_box1_wready),
-    .m_axil_box1_bvalid  (axil_box1_bvalid),
-    .m_axil_box1_bresp   (axil_box1_bresp),
-    .m_axil_box1_bready  (axil_box1_bready),
-    .m_axil_box1_arvalid (axil_box1_arvalid),
-    .m_axil_box1_araddr  (axil_box1_araddr),
-    .m_axil_box1_arready (axil_box1_arready),
-    .m_axil_box1_rvalid  (axil_box1_rvalid),
-    .m_axil_box1_rdata   (axil_box1_rdata),
-    .m_axil_box1_rresp   (axil_box1_rresp),
-    .m_axil_box1_rready  (axil_box1_rready),
-
-    .shell_rstn          (shell_rstn),
-    .shell_rst_done      (shell_rst_done),
-    .user_rstn           (user_rstn),
-    .user_rst_done       (user_rst_done),
-
-    .aclk                (axil_aclk),
-    .aresetn             (powerup_rstn)
-  );
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// QDMA Interface ( Host 2 card & Card 2 Host via PCIe)
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
   qdma_subsystem #(
     .MIN_PKT_LEN   (MIN_PKT_LEN),
@@ -1249,137 +1084,183 @@ module open_nic_shell #(
     .axis_aclk                            (axis_aclk)
   );
 
-  generate for (genvar i = 0; i < NUM_CMAC_PORT; i++) begin: cmac_port
-    packet_adapter #(
-      .CMAC_ID     (i),
-      .MIN_PKT_LEN (MIN_PKT_LEN),
-      .MAX_PKT_LEN (MAX_PKT_LEN)
-    ) packet_adapter_inst (
-      .s_axil_awvalid       (axil_adap_awvalid[i]),
-      .s_axil_awaddr        (axil_adap_awaddr[`getvec(32, i)]),
-      .s_axil_awready       (axil_adap_awready[i]),
-      .s_axil_wvalid        (axil_adap_wvalid[i]),
-      .s_axil_wdata         (axil_adap_wdata[`getvec(32, i)]),
-      .s_axil_wready        (axil_adap_wready[i]),
-      .s_axil_bvalid        (axil_adap_bvalid[i]),
-      .s_axil_bresp         (axil_adap_bresp[`getvec(2, i)]),
-      .s_axil_bready        (axil_adap_bready[i]),
-      .s_axil_arvalid       (axil_adap_arvalid[i]),
-      .s_axil_araddr        (axil_adap_araddr[`getvec(32, i)]),
-      .s_axil_arready       (axil_adap_arready[i]),
-      .s_axil_rvalid        (axil_adap_rvalid[i]),
-      .s_axil_rdata         (axil_adap_rdata[`getvec(32, i)]),
-      .s_axil_rresp         (axil_adap_rresp[`getvec(2, i)]),
-      .s_axil_rready        (axil_adap_rready[i]),
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// AXIL system configuration and router
+// -----------------------------------------------------------------------------------------------------------------------------------------
 
-      .s_axis_tx_tvalid     (axis_adap_tx_250mhz_tvalid[i]),
-      .s_axis_tx_tdata      (axis_adap_tx_250mhz_tdata[`getvec(512, i)]),
-      .s_axis_tx_tkeep      (axis_adap_tx_250mhz_tkeep[`getvec(64, i)]),
-      .s_axis_tx_tlast      (axis_adap_tx_250mhz_tlast[i]),
-      .s_axis_tx_tuser_size (axis_adap_tx_250mhz_tuser_size[`getvec(16, i)]),
-      .s_axis_tx_tuser_src  (axis_adap_tx_250mhz_tuser_src[`getvec(16, i)]),
-      .s_axis_tx_tuser_dst  (axis_adap_tx_250mhz_tuser_dst[`getvec(16, i)]),
-      .s_axis_tx_tready     (axis_adap_tx_250mhz_tready[i]),
-
-      .m_axis_rx_tvalid     (axis_adap_rx_250mhz_tvalid[i]),
-      .m_axis_rx_tdata      (axis_adap_rx_250mhz_tdata[`getvec(512, i)]),
-      .m_axis_rx_tkeep      (axis_adap_rx_250mhz_tkeep[`getvec(64, i)]),
-      .m_axis_rx_tlast      (axis_adap_rx_250mhz_tlast[i]),
-      .m_axis_rx_tuser_size (axis_adap_rx_250mhz_tuser_size[`getvec(16, i)]),
-      .m_axis_rx_tuser_src  (axis_adap_rx_250mhz_tuser_src[`getvec(16, i)]),
-      .m_axis_rx_tuser_dst  (axis_adap_rx_250mhz_tuser_dst[`getvec(16, i)]),
-      .m_axis_rx_tready     (axis_adap_rx_250mhz_tready[i]),
-
-      .m_axis_tx_tvalid     (axis_adap_tx_322mhz_tvalid[i]),
-      .m_axis_tx_tdata      (axis_adap_tx_322mhz_tdata[`getvec(512, i)]),
-      .m_axis_tx_tkeep      (axis_adap_tx_322mhz_tkeep[`getvec(64, i)]),
-      .m_axis_tx_tlast      (axis_adap_tx_322mhz_tlast[i]),
-      .m_axis_tx_tuser_err  (axis_adap_tx_322mhz_tuser_err[i]),
-      .m_axis_tx_tready     (axis_adap_tx_322mhz_tready[i]),
-
-      .s_axis_rx_tvalid     (axis_adap_rx_322mhz_tvalid[i]),
-      .s_axis_rx_tdata      (axis_adap_rx_322mhz_tdata[`getvec(512, i)]),
-      .s_axis_rx_tkeep      (axis_adap_rx_322mhz_tkeep[`getvec(64, i)]),
-      .s_axis_rx_tlast      (axis_adap_rx_322mhz_tlast[i]),
-      .s_axis_rx_tuser_err  (axis_adap_rx_322mhz_tuser_err[i]),
-
-      .mod_rstn             (adap_rstn[i]),
-      .mod_rst_done         (adap_rst_done[i]),
-
-      .axil_aclk            (axil_aclk),
-      .axis_aclk            (axis_aclk),
-      .cmac_clk             (cmac_clk[i])
-    );
-
-    cmac_subsystem #(
-      .CMAC_ID     (i),
-      .MIN_PKT_LEN (MIN_PKT_LEN),
-      .MAX_PKT_LEN (MAX_PKT_LEN)
-    ) cmac_subsystem_inst (
-      .s_axil_awvalid               (axil_cmac_awvalid[i]),
-      .s_axil_awaddr                (axil_cmac_awaddr[`getvec(32, i)]),
-      .s_axil_awready               (axil_cmac_awready[i]),
-      .s_axil_wvalid                (axil_cmac_wvalid[i]),
-      .s_axil_wdata                 (axil_cmac_wdata[`getvec(32, i)]),
-      .s_axil_wready                (axil_cmac_wready[i]),
-      .s_axil_bvalid                (axil_cmac_bvalid[i]),
-      .s_axil_bresp                 (axil_cmac_bresp[`getvec(2, i)]),
-      .s_axil_bready                (axil_cmac_bready[i]),
-      .s_axil_arvalid               (axil_cmac_arvalid[i]),
-      .s_axil_araddr                (axil_cmac_araddr[`getvec(32, i)]),
-      .s_axil_arready               (axil_cmac_arready[i]),
-      .s_axil_rvalid                (axil_cmac_rvalid[i]),
-      .s_axil_rdata                 (axil_cmac_rdata[`getvec(32, i)]),
-      .s_axil_rresp                 (axil_cmac_rresp[`getvec(2, i)]),
-      .s_axil_rready                (axil_cmac_rready[i]),
-
-      .s_axis_cmac_tx_tvalid        (axis_cmac_tx_tvalid[i]),
-      .s_axis_cmac_tx_tdata         (axis_cmac_tx_tdata[`getvec(512, i)]),
-      .s_axis_cmac_tx_tkeep         (axis_cmac_tx_tkeep[`getvec(64, i)]),
-      .s_axis_cmac_tx_tlast         (axis_cmac_tx_tlast[i]),
-      .s_axis_cmac_tx_tuser_err     (axis_cmac_tx_tuser_err[i]),
-      .s_axis_cmac_tx_tready        (axis_cmac_tx_tready[i]),
-
-      .m_axis_cmac_rx_tvalid        (axis_cmac_rx_tvalid[i]),
-      .m_axis_cmac_rx_tdata         (axis_cmac_rx_tdata[`getvec(512, i)]),
-      .m_axis_cmac_rx_tkeep         (axis_cmac_rx_tkeep[`getvec(64, i)]),
-      .m_axis_cmac_rx_tlast         (axis_cmac_rx_tlast[i]),
-      .m_axis_cmac_rx_tuser_err     (axis_cmac_rx_tuser_err[i]),
-
+  system_config #(
+    .BUILD_TIMESTAMP (BUILD_TIMESTAMP),
+    .NUM_CMAC_PORT   (NUM_CMAC_PORT)
+  ) system_config_inst (
 `ifdef __synthesis__
-      .gt_rxp                       (qsfp_rxp[`getvec(4, i)]),
-      .gt_rxn                       (qsfp_rxn[`getvec(4, i)]),
-      .gt_txp                       (qsfp_txp[`getvec(4, i)]),
-      .gt_txn                       (qsfp_txn[`getvec(4, i)]),
-      .gt_refclk_p                  (qsfp_refclk_p[i]),
-      .gt_refclk_n                  (qsfp_refclk_n[i]),
-
-      .cmac_clk                     (cmac_clk[i]),
-`else
-      .m_axis_cmac_tx_sim_tvalid    (m_axis_cmac_tx_sim_tvalid[i]),
-      .m_axis_cmac_tx_sim_tdata     (m_axis_cmac_tx_sim_tdata[`getvec(512, i)]),
-      .m_axis_cmac_tx_sim_tkeep     (m_axis_cmac_tx_sim_tkeep[`getvec(64, i)]),
-      .m_axis_cmac_tx_sim_tlast     (m_axis_cmac_tx_sim_tlast[i]),
-      .m_axis_cmac_tx_sim_tuser_err (m_axis_cmac_tx_sim_tuser_err[i]),
-      .m_axis_cmac_tx_sim_tready    (m_axis_cmac_tx_sim_tready[i]),
-
-      .s_axis_cmac_rx_sim_tvalid    (s_axis_cmac_rx_sim_tvalid[i]),
-      .s_axis_cmac_rx_sim_tdata     (s_axis_cmac_rx_sim_tdata[`getvec(512, i)]),
-      .s_axis_cmac_rx_sim_tkeep     (s_axis_cmac_rx_sim_tkeep[`getvec(64, i)]),
-      .s_axis_cmac_rx_sim_tlast     (s_axis_cmac_rx_sim_tlast[i]),
-      .s_axis_cmac_rx_sim_tuser_err (s_axis_cmac_rx_sim_tuser_err[i]),
-
-      .cmac_clk                     (cmac_clk[i]),
+    .s_axil_awvalid      (axil_pcie_awvalid),
+    .s_axil_awaddr       (axil_pcie_awaddr),
+    .s_axil_awready      (axil_pcie_awready),
+    .s_axil_wvalid       (axil_pcie_wvalid),
+    .s_axil_wdata        (axil_pcie_wdata),
+    .s_axil_wready       (axil_pcie_wready),
+    .s_axil_bvalid       (axil_pcie_bvalid),
+    .s_axil_bresp        (axil_pcie_bresp),
+    .s_axil_bready       (axil_pcie_bready),
+    .s_axil_arvalid      (axil_pcie_arvalid),
+    .s_axil_araddr       (axil_pcie_araddr),
+    .s_axil_arready      (axil_pcie_arready),
+    .s_axil_rvalid       (axil_pcie_rvalid),
+    .s_axil_rdata        (axil_pcie_rdata),
+    .s_axil_rresp        (axil_pcie_rresp),
+    .s_axil_rready       (axil_pcie_rready),
+`else // !`ifdef __synthesis__
+    .s_axil_awvalid      (s_axil_sim_awvalid),
+    .s_axil_awaddr       (s_axil_sim_awaddr),
+    .s_axil_awready      (s_axil_sim_awready),
+    .s_axil_wvalid       (s_axil_sim_wvalid),
+    .s_axil_wdata        (s_axil_sim_wdata),
+    .s_axil_wready       (s_axil_sim_wready),
+    .s_axil_bvalid       (s_axil_sim_bvalid),
+    .s_axil_bresp        (s_axil_sim_bresp),
+    .s_axil_bready       (s_axil_sim_bready),
+    .s_axil_arvalid      (s_axil_sim_arvalid),
+    .s_axil_araddr       (s_axil_sim_araddr),
+    .s_axil_arready      (s_axil_sim_arready),
+    .s_axil_rvalid       (s_axil_sim_rvalid),
+    .s_axil_rdata        (s_axil_sim_rdata),
+    .s_axil_rresp        (s_axil_sim_rresp),
+    .s_axil_rready       (s_axil_sim_rready),
 `endif
 
-      .mod_rstn                     (cmac_rstn[i]),
-      .mod_rst_done                 (cmac_rst_done[i]),
-      .axil_aclk                    (axil_aclk)
-    );
-  end: cmac_port
-  endgenerate
+    .m_axil_qdma_awvalid (axil_qdma_awvalid),
+    .m_axil_qdma_awaddr  (axil_qdma_awaddr),
+    .m_axil_qdma_awready (axil_qdma_awready),
+    .m_axil_qdma_wvalid  (axil_qdma_wvalid),
+    .m_axil_qdma_wdata   (axil_qdma_wdata),
+    .m_axil_qdma_wready  (axil_qdma_wready),
+    .m_axil_qdma_bvalid  (axil_qdma_bvalid),
+    .m_axil_qdma_bresp   (axil_qdma_bresp),
+    .m_axil_qdma_bready  (axil_qdma_bready),
+    .m_axil_qdma_arvalid (axil_qdma_arvalid),
+    .m_axil_qdma_araddr  (axil_qdma_araddr),
+    .m_axil_qdma_arready (axil_qdma_arready),
+    .m_axil_qdma_rvalid  (axil_qdma_rvalid),
+    .m_axil_qdma_rdata   (axil_qdma_rdata),
+    .m_axil_qdma_rresp   (axil_qdma_rresp),
+    .m_axil_qdma_rready  (axil_qdma_rready),
 
-  // RDMA subsystem
+    .m_axil_qdma_csr_awaddr (axil_qdma_csr_awaddr),
+    .m_axil_qdma_csr_awvalid(axil_qdma_csr_awvalid),
+    // Only allowed to program axil csr interface when qdma_csr_prog_done is 1'b1
+    .m_axil_qdma_csr_awready(axil_qdma_csr_awready && qdma_csr_prog_done),
+    .m_axil_qdma_csr_wdata  (axil_qdma_csr_wdata),
+    .m_axil_qdma_csr_wvalid (axil_qdma_csr_wvalid),
+    .m_axil_qdma_csr_wready (axil_qdma_csr_wready),
+    .m_axil_qdma_csr_bvalid (axil_qdma_csr_bvalid),
+    .m_axil_qdma_csr_bresp  (axil_qdma_csr_bresp),
+    .m_axil_qdma_csr_bready (axil_qdma_csr_bready),
+    .m_axil_qdma_csr_araddr (axil_qdma_csr_araddr),
+    .m_axil_qdma_csr_arvalid(axil_qdma_csr_arvalid),
+    .m_axil_qdma_csr_arready(axil_qdma_csr_arready),
+    .m_axil_qdma_csr_rdata  (axil_qdma_csr_rdata),
+    .m_axil_qdma_csr_rresp  (axil_qdma_csr_rresp),
+    .m_axil_qdma_csr_rvalid (axil_qdma_csr_rvalid),
+    .m_axil_qdma_csr_rready (axil_qdma_csr_rready),
+
+    .m_axil_adap_awvalid (axil_adap_awvalid),
+    .m_axil_adap_awaddr  (axil_adap_awaddr),
+    .m_axil_adap_awready (axil_adap_awready),
+    .m_axil_adap_wvalid  (axil_adap_wvalid),
+    .m_axil_adap_wdata   (axil_adap_wdata),
+    .m_axil_adap_wready  (axil_adap_wready),
+    .m_axil_adap_bvalid  (axil_adap_bvalid),
+    .m_axil_adap_bresp   (axil_adap_bresp),
+    .m_axil_adap_bready  (axil_adap_bready),
+    .m_axil_adap_arvalid (axil_adap_arvalid),
+    .m_axil_adap_araddr  (axil_adap_araddr),
+    .m_axil_adap_arready (axil_adap_arready),
+    .m_axil_adap_rvalid  (axil_adap_rvalid),
+    .m_axil_adap_rdata   (axil_adap_rdata),
+    .m_axil_adap_rresp   (axil_adap_rresp),
+    .m_axil_adap_rready  (axil_adap_rready),
+
+    .m_axil_cmac_awvalid (axil_cmac_awvalid),
+    .m_axil_cmac_awaddr  (axil_cmac_awaddr),
+    .m_axil_cmac_awready (axil_cmac_awready),
+    .m_axil_cmac_wvalid  (axil_cmac_wvalid),
+    .m_axil_cmac_wdata   (axil_cmac_wdata),
+    .m_axil_cmac_wready  (axil_cmac_wready),
+    .m_axil_cmac_bvalid  (axil_cmac_bvalid),
+    .m_axil_cmac_bresp   (axil_cmac_bresp),
+    .m_axil_cmac_bready  (axil_cmac_bready),
+    .m_axil_cmac_arvalid (axil_cmac_arvalid),
+    .m_axil_cmac_araddr  (axil_cmac_araddr),
+    .m_axil_cmac_arready (axil_cmac_arready),
+    .m_axil_cmac_rvalid  (axil_cmac_rvalid),
+    .m_axil_cmac_rdata   (axil_cmac_rdata),
+    .m_axil_cmac_rresp   (axil_cmac_rresp),
+    .m_axil_cmac_rready  (axil_cmac_rready),
+
+    .m_axil_rdma_awvalid (axil_rdma_awvalid),
+    .m_axil_rdma_awaddr  (axil_rdma_awaddr),
+    .m_axil_rdma_awready (axil_rdma_awready),
+    .m_axil_rdma_wvalid  (axil_rdma_wvalid),
+    .m_axil_rdma_wdata   (axil_rdma_wdata),
+    .m_axil_rdma_wready  (axil_rdma_wready),
+    .m_axil_rdma_bvalid  (axil_rdma_bvalid),
+    .m_axil_rdma_bresp   (axil_rdma_bresp),
+    .m_axil_rdma_bready  (axil_rdma_bready),
+    .m_axil_rdma_arvalid (axil_rdma_arvalid),
+    .m_axil_rdma_araddr  (axil_rdma_araddr),
+    .m_axil_rdma_arready (axil_rdma_arready),
+    .m_axil_rdma_rvalid  (axil_rdma_rvalid),
+    .m_axil_rdma_rdata   (axil_rdma_rdata),
+    .m_axil_rdma_rresp   (axil_rdma_rresp),
+    .m_axil_rdma_rready  (axil_rdma_rready),
+
+    .m_axil_box0_awvalid (axil_box0_awvalid),
+    .m_axil_box0_awaddr  (axil_box0_awaddr),
+    .m_axil_box0_awready (axil_box0_awready),
+    .m_axil_box0_wvalid  (axil_box0_wvalid),
+    .m_axil_box0_wdata   (axil_box0_wdata),
+    .m_axil_box0_wready  (axil_box0_wready),
+    .m_axil_box0_bvalid  (axil_box0_bvalid),
+    .m_axil_box0_bresp   (axil_box0_bresp),
+    .m_axil_box0_bready  (axil_box0_bready),
+    .m_axil_box0_arvalid (axil_box0_arvalid),
+    .m_axil_box0_araddr  (axil_box0_araddr),
+    .m_axil_box0_arready (axil_box0_arready),
+    .m_axil_box0_rvalid  (axil_box0_rvalid),
+    .m_axil_box0_rdata   (axil_box0_rdata),
+    .m_axil_box0_rresp   (axil_box0_rresp),
+    .m_axil_box0_rready  (axil_box0_rready),
+
+    .m_axil_box1_awvalid (axil_box1_awvalid),
+    .m_axil_box1_awaddr  (axil_box1_awaddr),
+    .m_axil_box1_awready (axil_box1_awready),
+    .m_axil_box1_wvalid  (axil_box1_wvalid),
+    .m_axil_box1_wdata   (axil_box1_wdata),
+    .m_axil_box1_wready  (axil_box1_wready),
+    .m_axil_box1_bvalid  (axil_box1_bvalid),
+    .m_axil_box1_bresp   (axil_box1_bresp),
+    .m_axil_box1_bready  (axil_box1_bready),
+    .m_axil_box1_arvalid (axil_box1_arvalid),
+    .m_axil_box1_araddr  (axil_box1_araddr),
+    .m_axil_box1_arready (axil_box1_arready),
+    .m_axil_box1_rvalid  (axil_box1_rvalid),
+    .m_axil_box1_rdata   (axil_box1_rdata),
+    .m_axil_box1_rresp   (axil_box1_rresp),
+    .m_axil_box1_rready  (axil_box1_rready),
+
+    .shell_rstn          (shell_rstn),
+    .shell_rst_done      (shell_rst_done),
+    .user_rstn           (user_rstn),
+    .user_rst_done       (user_rst_done),
+
+    .aclk                (axil_aclk),
+    .aresetn             (powerup_rstn)
+  );
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// RDMA ROCEv2 core (ERNIC)
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
   // TODO: retry buffer and hardware handshaking are not supported at the moment
   rdma_subsystem_wrapper rdma_subsystem_inst (
     // AXIL interface for RDMA control register
@@ -1975,6 +1856,345 @@ module open_nic_shell #(
     .axis_arestn                           (qdma_rstn)
 );
 
+  assign axi_rdma_send_write_payload_awqos = 16'd0;
+  assign axi_rdma_send_write_payload_arqos = 16'd0;
+  assign axi_rdma_rsp_payload_awqos = 4'd0;
+  assign axi_rdma_rsp_payload_arqos = 4'd0;
+  assign axi_qdma_mm_awqos  = 4'd0;
+  assign axi_qdma_mm_arqos  = 4'd0;
+
+  assign axi_rdma_get_wqe_awqos     = 4'd0;
+  assign axi_rdma_get_wqe_arqos     = 4'd0;
+  assign axi_rdma_get_payload_awqos = 4'd0;
+  assign axi_rdma_get_payload_arqos = 4'd0;
+  assign axi_rdma_completion_awqos  = 4'd0;
+  assign axi_rdma_completion_arqos  = 4'd0;
+
+  assign cmac2rdma_roce_axis_tready = 1'b1;
+  assign cmac2rdma_roce_axis_tuser  = 1'b1;
+
+  assign axi_sys_mem_wuser  = 64'd0;
+  assign axi_sys_mem_aruser = 12'd0;
+  assign axi_sys_mem_awuser = 12'd0;
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// USER LOGIC BOXES
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// 250Mhz clock domain box, contains:
+// Menshen RMT pipeline
+// Packet parser and filter (splits ROCEv2 and non-ROCEv2 packets)
+// DPA RISC-V Compute cluster
+  box_250mhz #(
+    .MIN_PKT_LEN   (MIN_PKT_LEN),
+    .MAX_PKT_LEN   (MAX_PKT_LEN),
+    .USE_PHYS_FUNC (USE_PHYS_FUNC),
+    .NUM_PHYS_FUNC (NUM_PHYS_FUNC),
+    .NUM_CMAC_PORT (NUM_CMAC_PORT)
+  ) box_250mhz_inst (
+    .s_axil_awvalid                   (axil_box0_awvalid),
+    .s_axil_awaddr                    (axil_box0_awaddr),
+    .s_axil_awready                   (axil_box0_awready),
+    .s_axil_wvalid                    (axil_box0_wvalid),
+    .s_axil_wdata                     (axil_box0_wdata),
+    .s_axil_wready                    (axil_box0_wready),
+    .s_axil_bvalid                    (axil_box0_bvalid),
+    .s_axil_bresp                     (axil_box0_bresp),
+    .s_axil_bready                    (axil_box0_bready),
+    .s_axil_arvalid                   (axil_box0_arvalid),
+    .s_axil_araddr                    (axil_box0_araddr),
+    .s_axil_arready                   (axil_box0_arready),
+    .s_axil_rvalid                    (axil_box0_rvalid),
+    .s_axil_rdata                     (axil_box0_rdata),
+    .s_axil_rresp                     (axil_box0_rresp),
+    .s_axil_rready                    (axil_box0_rready),
+
+
+    // From CMAC ADAPTER RX (ALL packets)
+    .s_axis_adap_rx_250mhz_tvalid     (axis_adap_rx_250mhz_tvalid),
+    .s_axis_adap_rx_250mhz_tdata      (axis_adap_rx_250mhz_tdata),
+    .s_axis_adap_rx_250mhz_tkeep      (axis_adap_rx_250mhz_tkeep),
+    .s_axis_adap_rx_250mhz_tlast      (axis_adap_rx_250mhz_tlast),
+    .s_axis_adap_rx_250mhz_tuser_size (axis_adap_rx_250mhz_tuser_size),
+    .s_axis_adap_rx_250mhz_tuser_src  (axis_adap_rx_250mhz_tuser_src),
+    .s_axis_adap_rx_250mhz_tuser_dst  (axis_adap_rx_250mhz_tuser_dst),
+    .s_axis_adap_rx_250mhz_tready     (axis_adap_rx_250mhz_tready),
+
+    // To QDMA RX (NON-ROCE packets)
+    .m_axis_qdma_c2h_tvalid           (axis_qdma_c2h_tvalid),
+    .m_axis_qdma_c2h_tdata            (axis_qdma_c2h_tdata),
+    .m_axis_qdma_c2h_tkeep            (axis_qdma_c2h_tkeep),
+    .m_axis_qdma_c2h_tlast            (axis_qdma_c2h_tlast),
+    .m_axis_qdma_c2h_tuser_size       (axis_qdma_c2h_tuser_size),
+    .m_axis_qdma_c2h_tuser_src        (axis_qdma_c2h_tuser_src),
+    .m_axis_qdma_c2h_tuser_dst        (axis_qdma_c2h_tuser_dst),
+    .m_axis_qdma_c2h_tready           (axis_qdma_c2h_tready),
+
+    // To RDMA CORE RX (ROCE packets)
+    .m_axis_user2rdma_roce_from_cmac_rx_tvalid (cmac2rdma_roce_axis_tvalid),
+    .m_axis_user2rdma_roce_from_cmac_rx_tdata  (cmac2rdma_roce_axis_tdata),
+    .m_axis_user2rdma_roce_from_cmac_rx_tkeep  (cmac2rdma_roce_axis_tkeep),
+    .m_axis_user2rdma_roce_from_cmac_rx_tlast  (cmac2rdma_roce_axis_tlast),
+    .m_axis_user2rdma_roce_from_cmac_rx_tready (cmac2rdma_roce_axis_tready),
+
+    // From RDMA CORE TX MERGER (ALL packets)
+    .s_axis_merged_tx_tvalid                   (rdma_merged_tx_axis_tvalid),
+    .s_axis_merged_tx_tdata                    (rdma_merged_tx_axis_tdata),
+    .s_axis_merged_tx_tkeep                    (rdma_merged_tx_axis_tkeep),
+    .s_axis_merged_tx_tlast                    (rdma_merged_tx_axis_tlast),
+    .s_axis_merged_tx_tready                   (rdma_merged_tx_axis_tready),
+
+    // To CMAC ADAPTER TX (ALL packets)
+    .m_axis_adap_tx_250mhz_tvalid     (axis_adap_tx_250mhz_tvalid),
+    .m_axis_adap_tx_250mhz_tdata      (axis_adap_tx_250mhz_tdata),
+    .m_axis_adap_tx_250mhz_tkeep      (axis_adap_tx_250mhz_tkeep),
+    .m_axis_adap_tx_250mhz_tlast      (axis_adap_tx_250mhz_tlast),
+    .m_axis_adap_tx_250mhz_tuser_size (axis_adap_tx_250mhz_tuser_size),
+    .m_axis_adap_tx_250mhz_tuser_src  (axis_adap_tx_250mhz_tuser_src),
+    .m_axis_adap_tx_250mhz_tuser_dst  (axis_adap_tx_250mhz_tuser_dst),
+    .m_axis_adap_tx_250mhz_tready     (axis_adap_tx_250mhz_tready),
+
+    // ieth or immdt data from rdma packets
+    .s_axis_rdma2user_ieth_immdt_tdata         (rdma2user_ieth_immdt_axis_tdata),
+    .s_axis_rdma2user_ieth_immdt_tlast         (rdma2user_ieth_immdt_axis_tlast),
+    .s_axis_rdma2user_ieth_immdt_tvalid        (rdma2user_ieth_immdt_axis_tvalid),
+    .s_axis_rdma2user_ieth_immdt_trdy          (rdma2user_ieth_immdt_axis_trdy),
+
+    // HW handshaking from user logic: Send WQE completion queue doorbell
+    .s_resp_hndler_i_send_cq_db_cnt_valid(resp_hndler_o_send_cq_db_cnt_valid),
+    .s_resp_hndler_i_send_cq_db_addr     (resp_hndler_o_send_cq_db_addr),
+    .s_resp_hndler_i_send_cq_db_cnt      (resp_hndler_o_send_cq_db_cnt),
+    .s_resp_hndler_o_send_cq_db_rdy      (resp_hndler_i_send_cq_db_rdy),
+
+    // HW handshaking from user logic: Send WQE producer index doorbell
+    .m_o_qp_sq_pidb_hndshk               (i_qp_sq_pidb_hndshk),
+    .m_o_qp_sq_pidb_wr_addr_hndshk       (i_qp_sq_pidb_wr_addr_hndshk),
+    .m_o_qp_sq_pidb_wr_valid_hndshk      (i_qp_sq_pidb_wr_valid_hndshk),
+    .m_i_qp_sq_pidb_wr_rdy               (o_qp_sq_pidb_wr_rdy),
+
+    // HW handshaking from user logic: RDMA-Send consumer index doorbell
+    .m_o_qp_rq_cidb_hndshk               (i_qp_rq_cidb_hndshk),
+    .m_o_qp_rq_cidb_wr_addr_hndshk       (i_qp_rq_cidb_wr_addr_hndshk),
+    .m_o_qp_rq_cidb_wr_valid_hndshk      (i_qp_rq_cidb_wr_valid_hndshk),
+    .m_i_qp_rq_cidb_wr_rdy               (o_qp_rq_cidb_wr_rdy),
+
+    // HW handshaking from user logic: RDMA-Send producer index doorbell
+    .s_rx_pkt_hndler_i_rq_db_data        (rx_pkt_hndler_o_rq_db_data),
+    .s_rx_pkt_hndler_i_rq_db_addr        (rx_pkt_hndler_o_rq_db_addr),
+    .s_rx_pkt_hndler_i_rq_db_data_valid  (rx_pkt_hndler_o_rq_db_data_valid),
+    .s_rx_pkt_hndler_o_rq_db_rdy         (rx_pkt_hndler_i_rq_db_rdy),
+
+    // AXI interface from the Compute Logic
+    .m_axi_dram   (axim_dpa_to_dram),
+
+    .mod_rstn     (user_250mhz_rstn),
+    .mod_rst_done (user_250mhz_rst_done),
+
+    .box_rstn     (box_250mhz_rstn),
+    .box_rst_done (box_250mhz_rst_done),
+
+    .axil_aclk    (axil_aclk),
+    .axis_aclk    (axis_aclk)
+  );
+
+// 322Mhz clock domain box, empty
+  box_322mhz #(
+    .MIN_PKT_LEN   (MIN_PKT_LEN),
+    .MAX_PKT_LEN   (MAX_PKT_LEN),
+    .NUM_CMAC_PORT (NUM_CMAC_PORT)
+  ) box_322mhz_inst (
+    .s_axil_awvalid                  (axil_box1_awvalid),
+    .s_axil_awaddr                   (axil_box1_awaddr),
+    .s_axil_awready                  (axil_box1_awready),
+    .s_axil_wvalid                   (axil_box1_wvalid),
+    .s_axil_wdata                    (axil_box1_wdata),
+    .s_axil_wready                   (axil_box1_wready),
+    .s_axil_bvalid                   (axil_box1_bvalid),
+    .s_axil_bresp                    (axil_box1_bresp),
+    .s_axil_bready                   (axil_box1_bready),
+    .s_axil_arvalid                  (axil_box1_arvalid),
+    .s_axil_araddr                   (axil_box1_araddr),
+    .s_axil_arready                  (axil_box1_arready),
+    .s_axil_rvalid                   (axil_box1_rvalid),
+    .s_axil_rdata                    (axil_box1_rdata),
+    .s_axil_rresp                    (axil_box1_rresp),
+    .s_axil_rready                   (axil_box1_rready),
+
+    .s_axis_adap_tx_322mhz_tvalid    (axis_adap_tx_322mhz_tvalid),
+    .s_axis_adap_tx_322mhz_tdata     (axis_adap_tx_322mhz_tdata),
+    .s_axis_adap_tx_322mhz_tkeep     (axis_adap_tx_322mhz_tkeep),
+    .s_axis_adap_tx_322mhz_tlast     (axis_adap_tx_322mhz_tlast),
+    .s_axis_adap_tx_322mhz_tuser_err (axis_adap_tx_322mhz_tuser_err),
+    .s_axis_adap_tx_322mhz_tready    (axis_adap_tx_322mhz_tready),
+
+    .m_axis_adap_rx_322mhz_tvalid    (axis_adap_rx_322mhz_tvalid),
+    .m_axis_adap_rx_322mhz_tdata     (axis_adap_rx_322mhz_tdata),
+    .m_axis_adap_rx_322mhz_tkeep     (axis_adap_rx_322mhz_tkeep),
+    .m_axis_adap_rx_322mhz_tlast     (axis_adap_rx_322mhz_tlast),
+    .m_axis_adap_rx_322mhz_tuser_err (axis_adap_rx_322mhz_tuser_err),
+
+    .m_axis_cmac_tx_tvalid           (axis_cmac_tx_tvalid),
+    .m_axis_cmac_tx_tdata            (axis_cmac_tx_tdata),
+    .m_axis_cmac_tx_tkeep            (axis_cmac_tx_tkeep),
+    .m_axis_cmac_tx_tlast            (axis_cmac_tx_tlast),
+    .m_axis_cmac_tx_tuser_err        (axis_cmac_tx_tuser_err),
+    .m_axis_cmac_tx_tready           (axis_cmac_tx_tready),
+
+    .s_axis_cmac_rx_tvalid           (axis_cmac_rx_tvalid),
+    .s_axis_cmac_rx_tdata            (axis_cmac_rx_tdata),
+    .s_axis_cmac_rx_tkeep            (axis_cmac_rx_tkeep),
+    .s_axis_cmac_rx_tlast            (axis_cmac_rx_tlast),
+    .s_axis_cmac_rx_tuser_err        (axis_cmac_rx_tuser_err),
+
+    .mod_rstn                        (user_322mhz_rstn),
+    .mod_rst_done                    (user_322mhz_rst_done),
+
+    .box_rstn                        (box_322mhz_rstn),
+    .box_rst_done                    (box_322mhz_rst_done),
+
+    .axil_aclk                       (axil_aclk),
+    .cmac_clk                        (cmac_clk)
+  );
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// PACKET ADAPTER and CMAC
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+// note that the 322Mhz box actually sits between the cmac and the adapter in the datapath
+  generate for (genvar i = 0; i < NUM_CMAC_PORT; i++) begin: cmac_port
+    packet_adapter #(
+      .CMAC_ID     (i),
+      .MIN_PKT_LEN (MIN_PKT_LEN),
+      .MAX_PKT_LEN (MAX_PKT_LEN)
+    ) packet_adapter_inst (
+      .s_axil_awvalid       (axil_adap_awvalid[i]),
+      .s_axil_awaddr        (axil_adap_awaddr[`getvec(32, i)]),
+      .s_axil_awready       (axil_adap_awready[i]),
+      .s_axil_wvalid        (axil_adap_wvalid[i]),
+      .s_axil_wdata         (axil_adap_wdata[`getvec(32, i)]),
+      .s_axil_wready        (axil_adap_wready[i]),
+      .s_axil_bvalid        (axil_adap_bvalid[i]),
+      .s_axil_bresp         (axil_adap_bresp[`getvec(2, i)]),
+      .s_axil_bready        (axil_adap_bready[i]),
+      .s_axil_arvalid       (axil_adap_arvalid[i]),
+      .s_axil_araddr        (axil_adap_araddr[`getvec(32, i)]),
+      .s_axil_arready       (axil_adap_arready[i]),
+      .s_axil_rvalid        (axil_adap_rvalid[i]),
+      .s_axil_rdata         (axil_adap_rdata[`getvec(32, i)]),
+      .s_axil_rresp         (axil_adap_rresp[`getvec(2, i)]),
+      .s_axil_rready        (axil_adap_rready[i]),
+
+      .s_axis_tx_tvalid     (axis_adap_tx_250mhz_tvalid[i]),
+      .s_axis_tx_tdata      (axis_adap_tx_250mhz_tdata[`getvec(512, i)]),
+      .s_axis_tx_tkeep      (axis_adap_tx_250mhz_tkeep[`getvec(64, i)]),
+      .s_axis_tx_tlast      (axis_adap_tx_250mhz_tlast[i]),
+      .s_axis_tx_tuser_size (axis_adap_tx_250mhz_tuser_size[`getvec(16, i)]),
+      .s_axis_tx_tuser_src  (axis_adap_tx_250mhz_tuser_src[`getvec(16, i)]),
+      .s_axis_tx_tuser_dst  (axis_adap_tx_250mhz_tuser_dst[`getvec(16, i)]),
+      .s_axis_tx_tready     (axis_adap_tx_250mhz_tready[i]),
+
+      .m_axis_rx_tvalid     (axis_adap_rx_250mhz_tvalid[i]),
+      .m_axis_rx_tdata      (axis_adap_rx_250mhz_tdata[`getvec(512, i)]),
+      .m_axis_rx_tkeep      (axis_adap_rx_250mhz_tkeep[`getvec(64, i)]),
+      .m_axis_rx_tlast      (axis_adap_rx_250mhz_tlast[i]),
+      .m_axis_rx_tuser_size (axis_adap_rx_250mhz_tuser_size[`getvec(16, i)]),
+      .m_axis_rx_tuser_src  (axis_adap_rx_250mhz_tuser_src[`getvec(16, i)]),
+      .m_axis_rx_tuser_dst  (axis_adap_rx_250mhz_tuser_dst[`getvec(16, i)]),
+      .m_axis_rx_tready     (axis_adap_rx_250mhz_tready[i]),
+
+      .m_axis_tx_tvalid     (axis_adap_tx_322mhz_tvalid[i]),
+      .m_axis_tx_tdata      (axis_adap_tx_322mhz_tdata[`getvec(512, i)]),
+      .m_axis_tx_tkeep      (axis_adap_tx_322mhz_tkeep[`getvec(64, i)]),
+      .m_axis_tx_tlast      (axis_adap_tx_322mhz_tlast[i]),
+      .m_axis_tx_tuser_err  (axis_adap_tx_322mhz_tuser_err[i]),
+      .m_axis_tx_tready     (axis_adap_tx_322mhz_tready[i]),
+
+      .s_axis_rx_tvalid     (axis_adap_rx_322mhz_tvalid[i]),
+      .s_axis_rx_tdata      (axis_adap_rx_322mhz_tdata[`getvec(512, i)]),
+      .s_axis_rx_tkeep      (axis_adap_rx_322mhz_tkeep[`getvec(64, i)]),
+      .s_axis_rx_tlast      (axis_adap_rx_322mhz_tlast[i]),
+      .s_axis_rx_tuser_err  (axis_adap_rx_322mhz_tuser_err[i]),
+
+      .mod_rstn             (adap_rstn[i]),
+      .mod_rst_done         (adap_rst_done[i]),
+
+      .axil_aclk            (axil_aclk),
+      .axis_aclk            (axis_aclk),
+      .cmac_clk             (cmac_clk[i])
+    );
+
+    cmac_subsystem #(
+      .CMAC_ID     (i),
+      .MIN_PKT_LEN (MIN_PKT_LEN),
+      .MAX_PKT_LEN (MAX_PKT_LEN)
+      ) cmac_subsystem_inst (
+      .s_axil_awvalid               (axil_cmac_awvalid[i]),
+      .s_axil_awaddr                (axil_cmac_awaddr[`getvec(32, i)]),
+      .s_axil_awready               (axil_cmac_awready[i]),
+      .s_axil_wvalid                (axil_cmac_wvalid[i]),
+      .s_axil_wdata                 (axil_cmac_wdata[`getvec(32, i)]),
+      .s_axil_wready                (axil_cmac_wready[i]),
+      .s_axil_bvalid                (axil_cmac_bvalid[i]),
+      .s_axil_bresp                 (axil_cmac_bresp[`getvec(2, i)]),
+      .s_axil_bready                (axil_cmac_bready[i]),
+      .s_axil_arvalid               (axil_cmac_arvalid[i]),
+      .s_axil_araddr                (axil_cmac_araddr[`getvec(32, i)]),
+      .s_axil_arready               (axil_cmac_arready[i]),
+      .s_axil_rvalid                (axil_cmac_rvalid[i]),
+      .s_axil_rdata                 (axil_cmac_rdata[`getvec(32, i)]),
+      .s_axil_rresp                 (axil_cmac_rresp[`getvec(2, i)]),
+      .s_axil_rready                (axil_cmac_rready[i]),
+
+      .s_axis_cmac_tx_tvalid        (axis_cmac_tx_tvalid[i]),
+      .s_axis_cmac_tx_tdata         (axis_cmac_tx_tdata[`getvec(512, i)]),
+      .s_axis_cmac_tx_tkeep         (axis_cmac_tx_tkeep[`getvec(64, i)]),
+      .s_axis_cmac_tx_tlast         (axis_cmac_tx_tlast[i]),
+      .s_axis_cmac_tx_tuser_err     (axis_cmac_tx_tuser_err[i]),
+      .s_axis_cmac_tx_tready        (axis_cmac_tx_tready[i]),
+
+      .m_axis_cmac_rx_tvalid        (axis_cmac_rx_tvalid[i]),
+      .m_axis_cmac_rx_tdata         (axis_cmac_rx_tdata[`getvec(512, i)]),
+      .m_axis_cmac_rx_tkeep         (axis_cmac_rx_tkeep[`getvec(64, i)]),
+      .m_axis_cmac_rx_tlast         (axis_cmac_rx_tlast[i]),
+      .m_axis_cmac_rx_tuser_err     (axis_cmac_rx_tuser_err[i]),
+
+`ifdef __synthesis__
+      .gt_rxp                       (qsfp_rxp[`getvec(4, i)]),
+      .gt_rxn                       (qsfp_rxn[`getvec(4, i)]),
+      .gt_txp                       (qsfp_txp[`getvec(4, i)]),
+      .gt_txn                       (qsfp_txn[`getvec(4, i)]),
+      .gt_refclk_p                  (qsfp_refclk_p[i]),
+      .gt_refclk_n                  (qsfp_refclk_n[i]),
+
+      .cmac_clk                     (cmac_clk[i]),
+`else
+      .m_axis_cmac_tx_sim_tvalid    (m_axis_cmac_tx_sim_tvalid[i]),
+      .m_axis_cmac_tx_sim_tdata     (m_axis_cmac_tx_sim_tdata[`getvec(512, i)]),
+      .m_axis_cmac_tx_sim_tkeep     (m_axis_cmac_tx_sim_tkeep[`getvec(64, i)]),
+      .m_axis_cmac_tx_sim_tlast     (m_axis_cmac_tx_sim_tlast[i]),
+      .m_axis_cmac_tx_sim_tuser_err (m_axis_cmac_tx_sim_tuser_err[i]),
+      .m_axis_cmac_tx_sim_tready    (m_axis_cmac_tx_sim_tready[i]),
+
+      .s_axis_cmac_rx_sim_tvalid    (s_axis_cmac_rx_sim_tvalid[i]),
+      .s_axis_cmac_rx_sim_tdata     (s_axis_cmac_rx_sim_tdata[`getvec(512, i)]),
+      .s_axis_cmac_rx_sim_tkeep     (s_axis_cmac_rx_sim_tkeep[`getvec(64, i)]),
+      .s_axis_cmac_rx_sim_tlast     (s_axis_cmac_rx_sim_tlast[i]),
+      .s_axis_cmac_rx_sim_tuser_err (s_axis_cmac_rx_sim_tuser_err[i]),
+
+      .cmac_clk                     (cmac_clk[i]),
+`endif
+
+      .mod_rstn                     (cmac_rstn[i]),
+      .mod_rst_done                 (cmac_rst_done[i]),
+      .axil_aclk                    (axil_aclk)
+    );
+  end: cmac_port
+  endgenerate
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// MEMORY INTERFACES
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
 `ifdef __au55c__
 
 IBUFDS hbm_ref_clk (
@@ -2065,7 +2285,7 @@ for (genvar i = 0; i < HBM_DPA_PORTS; i++) begin : gen_hbm_dpa
     assign hbm_dpa_wvalid[i]  = axim_dpa_to_dram[i].w_valid;
     assign axim_dpa_to_dram[i].w_ready = hbm_dpa_wready[i];
 
-    assign axim_dpa_to_dram[i].b_id    = hbm_dpa_bid[i][cache_ss_pkg::IdWidth-1:0];
+    assign axim_dpa_to_dram[i].b_id    = hbm_dpa_bid[i][dpa_pkg::DramIdWidth-1:0];
     assign axim_dpa_to_dram[i].b_resp  = hbm_dpa_bresp[i];
     assign axim_dpa_to_dram[i].b_user  = '0;
     assign axim_dpa_to_dram[i].b_valid = hbm_dpa_bvalid[i];
@@ -2083,7 +2303,7 @@ for (genvar i = 0; i < HBM_DPA_PORTS; i++) begin : gen_hbm_dpa
     assign hbm_dpa_arvalid[i] = axim_dpa_to_dram[i].ar_valid;
     assign axim_dpa_to_dram[i].ar_ready = hbm_dpa_arready[i];
 
-    assign axim_dpa_to_dram[i].r_id    = hbm_dpa_rid[i][cache_ss_pkg::IdWidth-1:0];
+    assign axim_dpa_to_dram[i].r_id    = hbm_dpa_rid[i][dpa_pkg::DramIdWidth-1:0];
     assign axim_dpa_to_dram[i].r_data  = hbm_dpa_rdata[i];
     assign axim_dpa_to_dram[i].r_resp  = hbm_dpa_rresp[i];
     assign axim_dpa_to_dram[i].r_last  = hbm_dpa_rlast[i];
@@ -2368,197 +2588,5 @@ hbm_interface_wrapper hbm_inst (
 );
 
 `endif
-
-  // User logic boxes
-  box_250mhz #(
-    .MIN_PKT_LEN   (MIN_PKT_LEN),
-    .MAX_PKT_LEN   (MAX_PKT_LEN),
-    .USE_PHYS_FUNC (USE_PHYS_FUNC),
-    .NUM_PHYS_FUNC (NUM_PHYS_FUNC),
-    .NUM_CMAC_PORT (NUM_CMAC_PORT)
-  ) box_250mhz_inst (
-    .s_axil_awvalid                   (axil_box0_awvalid),
-    .s_axil_awaddr                    (axil_box0_awaddr),
-    .s_axil_awready                   (axil_box0_awready),
-    .s_axil_wvalid                    (axil_box0_wvalid),
-    .s_axil_wdata                     (axil_box0_wdata),
-    .s_axil_wready                    (axil_box0_wready),
-    .s_axil_bvalid                    (axil_box0_bvalid),
-    .s_axil_bresp                     (axil_box0_bresp),
-    .s_axil_bready                    (axil_box0_bready),
-    .s_axil_arvalid                   (axil_box0_arvalid),
-    .s_axil_araddr                    (axil_box0_araddr),
-    .s_axil_arready                   (axil_box0_arready),
-    .s_axil_rvalid                    (axil_box0_rvalid),
-    .s_axil_rdata                     (axil_box0_rdata),
-    .s_axil_rresp                     (axil_box0_rresp),
-    .s_axil_rready                    (axil_box0_rready),
-
-
-    // From CMAC ADAPTER RX (ALL packets)
-    .s_axis_adap_rx_250mhz_tvalid     (axis_adap_rx_250mhz_tvalid),
-    .s_axis_adap_rx_250mhz_tdata      (axis_adap_rx_250mhz_tdata),
-    .s_axis_adap_rx_250mhz_tkeep      (axis_adap_rx_250mhz_tkeep),
-    .s_axis_adap_rx_250mhz_tlast      (axis_adap_rx_250mhz_tlast),
-    .s_axis_adap_rx_250mhz_tuser_size (axis_adap_rx_250mhz_tuser_size),
-    .s_axis_adap_rx_250mhz_tuser_src  (axis_adap_rx_250mhz_tuser_src),
-    .s_axis_adap_rx_250mhz_tuser_dst  (axis_adap_rx_250mhz_tuser_dst),
-    .s_axis_adap_rx_250mhz_tready     (axis_adap_rx_250mhz_tready),
-
-    // To QDMA RX (NON-ROCE packets)
-    .m_axis_qdma_c2h_tvalid           (axis_qdma_c2h_tvalid),
-    .m_axis_qdma_c2h_tdata            (axis_qdma_c2h_tdata),
-    .m_axis_qdma_c2h_tkeep            (axis_qdma_c2h_tkeep),
-    .m_axis_qdma_c2h_tlast            (axis_qdma_c2h_tlast),
-    .m_axis_qdma_c2h_tuser_size       (axis_qdma_c2h_tuser_size),
-    .m_axis_qdma_c2h_tuser_src        (axis_qdma_c2h_tuser_src),
-    .m_axis_qdma_c2h_tuser_dst        (axis_qdma_c2h_tuser_dst),
-    .m_axis_qdma_c2h_tready           (axis_qdma_c2h_tready),
-
-    // To RDMA CORE RX (ROCE packets)
-    .m_axis_user2rdma_roce_from_cmac_rx_tvalid (cmac2rdma_roce_axis_tvalid),
-    .m_axis_user2rdma_roce_from_cmac_rx_tdata  (cmac2rdma_roce_axis_tdata),
-    .m_axis_user2rdma_roce_from_cmac_rx_tkeep  (cmac2rdma_roce_axis_tkeep),
-    .m_axis_user2rdma_roce_from_cmac_rx_tlast  (cmac2rdma_roce_axis_tlast),
-    .m_axis_user2rdma_roce_from_cmac_rx_tready (cmac2rdma_roce_axis_tready),
-
-    // From RDMA CORE TX MERGER (ALL packets)
-    .s_axis_merged_tx_tvalid                   (rdma_merged_tx_axis_tvalid),
-    .s_axis_merged_tx_tdata                    (rdma_merged_tx_axis_tdata),
-    .s_axis_merged_tx_tkeep                    (rdma_merged_tx_axis_tkeep),
-    .s_axis_merged_tx_tlast                    (rdma_merged_tx_axis_tlast),
-    .s_axis_merged_tx_tready                   (rdma_merged_tx_axis_tready),
-
-    // To CMAC ADAPTER TX (ALL packets)
-    .m_axis_adap_tx_250mhz_tvalid     (axis_adap_tx_250mhz_tvalid),
-    .m_axis_adap_tx_250mhz_tdata      (axis_adap_tx_250mhz_tdata),
-    .m_axis_adap_tx_250mhz_tkeep      (axis_adap_tx_250mhz_tkeep),
-    .m_axis_adap_tx_250mhz_tlast      (axis_adap_tx_250mhz_tlast),
-    .m_axis_adap_tx_250mhz_tuser_size (axis_adap_tx_250mhz_tuser_size),
-    .m_axis_adap_tx_250mhz_tuser_src  (axis_adap_tx_250mhz_tuser_src),
-    .m_axis_adap_tx_250mhz_tuser_dst  (axis_adap_tx_250mhz_tuser_dst),
-    .m_axis_adap_tx_250mhz_tready     (axis_adap_tx_250mhz_tready),
-
-    // ieth or immdt data from rdma packets
-    .s_axis_rdma2user_ieth_immdt_tdata         (rdma2user_ieth_immdt_axis_tdata),
-    .s_axis_rdma2user_ieth_immdt_tlast         (rdma2user_ieth_immdt_axis_tlast),
-    .s_axis_rdma2user_ieth_immdt_tvalid        (rdma2user_ieth_immdt_axis_tvalid),
-    .s_axis_rdma2user_ieth_immdt_trdy          (rdma2user_ieth_immdt_axis_trdy),
-
-    // HW handshaking from user logic: Send WQE completion queue doorbell
-    .s_resp_hndler_i_send_cq_db_cnt_valid(resp_hndler_o_send_cq_db_cnt_valid),
-    .s_resp_hndler_i_send_cq_db_addr     (resp_hndler_o_send_cq_db_addr),
-    .s_resp_hndler_i_send_cq_db_cnt      (resp_hndler_o_send_cq_db_cnt),
-    .s_resp_hndler_o_send_cq_db_rdy      (resp_hndler_i_send_cq_db_rdy),
-
-    // HW handshaking from user logic: Send WQE producer index doorbell
-    .m_o_qp_sq_pidb_hndshk               (i_qp_sq_pidb_hndshk),
-    .m_o_qp_sq_pidb_wr_addr_hndshk       (i_qp_sq_pidb_wr_addr_hndshk),
-    .m_o_qp_sq_pidb_wr_valid_hndshk      (i_qp_sq_pidb_wr_valid_hndshk),
-    .m_i_qp_sq_pidb_wr_rdy               (o_qp_sq_pidb_wr_rdy),
-
-    // HW handshaking from user logic: RDMA-Send consumer index doorbell
-    .m_o_qp_rq_cidb_hndshk               (i_qp_rq_cidb_hndshk),
-    .m_o_qp_rq_cidb_wr_addr_hndshk       (i_qp_rq_cidb_wr_addr_hndshk),
-    .m_o_qp_rq_cidb_wr_valid_hndshk      (i_qp_rq_cidb_wr_valid_hndshk),
-    .m_i_qp_rq_cidb_wr_rdy               (o_qp_rq_cidb_wr_rdy),
-
-    // HW handshaking from user logic: RDMA-Send producer index doorbell
-    .s_rx_pkt_hndler_i_rq_db_data        (rx_pkt_hndler_o_rq_db_data),
-    .s_rx_pkt_hndler_i_rq_db_addr        (rx_pkt_hndler_o_rq_db_addr),
-    .s_rx_pkt_hndler_i_rq_db_data_valid  (rx_pkt_hndler_o_rq_db_data_valid),
-    .s_rx_pkt_hndler_o_rq_db_rdy         (rx_pkt_hndler_i_rq_db_rdy),
-
-    // AXI interface from the Compute Logic
-    .m_axi_dram   (axim_dpa_to_dram),
-
-    .mod_rstn     (user_250mhz_rstn),
-    .mod_rst_done (user_250mhz_rst_done),
-
-    .box_rstn     (box_250mhz_rstn),
-    .box_rst_done (box_250mhz_rst_done),
-
-    .axil_aclk    (axil_aclk),
-    .axis_aclk    (axis_aclk)
-  );
-
-  box_322mhz #(
-    .MIN_PKT_LEN   (MIN_PKT_LEN),
-    .MAX_PKT_LEN   (MAX_PKT_LEN),
-    .NUM_CMAC_PORT (NUM_CMAC_PORT)
-  ) box_322mhz_inst (
-    .s_axil_awvalid                  (axil_box1_awvalid),
-    .s_axil_awaddr                   (axil_box1_awaddr),
-    .s_axil_awready                  (axil_box1_awready),
-    .s_axil_wvalid                   (axil_box1_wvalid),
-    .s_axil_wdata                    (axil_box1_wdata),
-    .s_axil_wready                   (axil_box1_wready),
-    .s_axil_bvalid                   (axil_box1_bvalid),
-    .s_axil_bresp                    (axil_box1_bresp),
-    .s_axil_bready                   (axil_box1_bready),
-    .s_axil_arvalid                  (axil_box1_arvalid),
-    .s_axil_araddr                   (axil_box1_araddr),
-    .s_axil_arready                  (axil_box1_arready),
-    .s_axil_rvalid                   (axil_box1_rvalid),
-    .s_axil_rdata                    (axil_box1_rdata),
-    .s_axil_rresp                    (axil_box1_rresp),
-    .s_axil_rready                   (axil_box1_rready),
-
-    .s_axis_adap_tx_322mhz_tvalid    (axis_adap_tx_322mhz_tvalid),
-    .s_axis_adap_tx_322mhz_tdata     (axis_adap_tx_322mhz_tdata),
-    .s_axis_adap_tx_322mhz_tkeep     (axis_adap_tx_322mhz_tkeep),
-    .s_axis_adap_tx_322mhz_tlast     (axis_adap_tx_322mhz_tlast),
-    .s_axis_adap_tx_322mhz_tuser_err (axis_adap_tx_322mhz_tuser_err),
-    .s_axis_adap_tx_322mhz_tready    (axis_adap_tx_322mhz_tready),
-
-    .m_axis_adap_rx_322mhz_tvalid    (axis_adap_rx_322mhz_tvalid),
-    .m_axis_adap_rx_322mhz_tdata     (axis_adap_rx_322mhz_tdata),
-    .m_axis_adap_rx_322mhz_tkeep     (axis_adap_rx_322mhz_tkeep),
-    .m_axis_adap_rx_322mhz_tlast     (axis_adap_rx_322mhz_tlast),
-    .m_axis_adap_rx_322mhz_tuser_err (axis_adap_rx_322mhz_tuser_err),
-
-    .m_axis_cmac_tx_tvalid           (axis_cmac_tx_tvalid),
-    .m_axis_cmac_tx_tdata            (axis_cmac_tx_tdata),
-    .m_axis_cmac_tx_tkeep            (axis_cmac_tx_tkeep),
-    .m_axis_cmac_tx_tlast            (axis_cmac_tx_tlast),
-    .m_axis_cmac_tx_tuser_err        (axis_cmac_tx_tuser_err),
-    .m_axis_cmac_tx_tready           (axis_cmac_tx_tready),
-
-    .s_axis_cmac_rx_tvalid           (axis_cmac_rx_tvalid),
-    .s_axis_cmac_rx_tdata            (axis_cmac_rx_tdata),
-    .s_axis_cmac_rx_tkeep            (axis_cmac_rx_tkeep),
-    .s_axis_cmac_rx_tlast            (axis_cmac_rx_tlast),
-    .s_axis_cmac_rx_tuser_err        (axis_cmac_rx_tuser_err),
-
-    .mod_rstn                        (user_322mhz_rstn),
-    .mod_rst_done                    (user_322mhz_rst_done),
-
-    .box_rstn                        (box_322mhz_rstn),
-    .box_rst_done                    (box_322mhz_rst_done),
-
-    .axil_aclk                       (axil_aclk),
-    .cmac_clk                        (cmac_clk)
-  );
-
-  assign axi_rdma_send_write_payload_awqos = 16'd0;
-  assign axi_rdma_send_write_payload_arqos = 16'd0;
-  assign axi_rdma_rsp_payload_awqos = 4'd0;
-  assign axi_rdma_rsp_payload_arqos = 4'd0;
-  assign axi_qdma_mm_awqos  = 4'd0;
-  assign axi_qdma_mm_arqos  = 4'd0;
-
-  assign axi_rdma_get_wqe_awqos     = 4'd0;
-  assign axi_rdma_get_wqe_arqos     = 4'd0;
-  assign axi_rdma_get_payload_awqos = 4'd0;
-  assign axi_rdma_get_payload_arqos = 4'd0;
-  assign axi_rdma_completion_awqos  = 4'd0;
-  assign axi_rdma_completion_arqos  = 4'd0;
-
-  assign cmac2rdma_roce_axis_tready = 1'b1;
-  assign cmac2rdma_roce_axis_tuser  = 1'b1;
-
-  assign axi_sys_mem_wuser  = 64'd0;
-  assign axi_sys_mem_aruser = 12'd0;
-  assign axi_sys_mem_awuser = 12'd0;
 
 endmodule: open_nic_shell

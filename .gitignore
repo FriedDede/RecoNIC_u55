@@ -6,3 +6,5 @@ build/*
 
 scripts/.Xil
 HL_agent
+.claude
+CLAUDE.md

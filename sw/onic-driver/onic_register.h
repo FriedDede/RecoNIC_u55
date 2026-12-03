@@ -253,4 +253,11 @@
 #define CMAC_ADPT_OFFSET_RX_PKT_DROP(i)			(CMAC_ADPT_OFFSET(i) + 0x14)
 #define CMAC_ADPT_OFFSET_RX_PKT_ERROR(i)		(CMAC_ADPT_OFFSET(i) + 0x18)
 
+/* DPA lanes (compute logic window of BAR2). Each lane owns a 4 KB desc_mem.
+ * DPA_N_LANES must match dpa_pkg::N_LANES (max 16). */
+#define DPA_N_LANES					1
+#define DPA_LANE_BASE					0x410000
+#define DPA_LANE_SIZE					0x1000
+#define DPA_LANE_OFFSET(i)				(DPA_LANE_BASE + ((i) * DPA_LANE_SIZE))
+
 #endif

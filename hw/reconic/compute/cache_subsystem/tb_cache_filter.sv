@@ -158,6 +158,41 @@ module tb_cache_filter();
     end
 
     // ---------------------------------------------------------
+    // Checking: page mover activity and a verdict
+    // ---------------------------------------------------------
+    localparam NUM_SETS = 1 << INDEX_BITS;
+    localparam TAG_BITS = ADDR_WIDTH - OFFSET_BITS - INDEX_BITS;
+
+    int n_fetch = 0, n_evict = 0, err_cnt = 0;
+    int f_snap, e_snap;
+
+    always @(posedge aclk) begin
+        if (o_start_page_fetch) n_fetch++;
+        if (o_start_page_evict) n_evict++;
+    end
+
+    task automatic snap();
+        f_snap = n_fetch; e_snap = n_evict;
+    endtask
+
+    // fetches / evictions started since snap()
+    task automatic expect_mv(input string what, input int df, input int de);
+        if (n_fetch - f_snap != df || n_evict - e_snap != de) begin
+            err_cnt++;
+            $display("[%0t] CHECK FAILED: %s: fetches %0d (exp %0d), evictions %0d (exp %0d)",
+                     $time, what, n_fetch - f_snap, df, n_evict - e_snap, de);
+        end else
+            $display("[%0t] CHECK ok: %s (fetch +%0d, evict +%0d)", $time, what, df, de);
+    endtask
+
+    // watchdog
+    initial begin
+        #20ms;
+        $display("TEST FAILED: watchdog");
+        $fatal(1, "watchdog");
+    end
+
+    // ---------------------------------------------------------
     // BFM Tasks for CPU Request Generation
     // ---------------------------------------------------------
     task cpu_read(input [ADDR_WIDTH-1:0] addr);
@@ -244,11 +279,15 @@ module tb_cache_filter();
         
         // TEST 1: Read Miss (Clean) -> Triggers Fetch
         $display("\n--- TEST 1: Read Miss (Clean Line) ---");
+        snap();
         cpu_read(40'h00_0820_0000); 
+        expect_mv("TEST 1 clean miss", 1, 0);
 
         // TEST 2: Read Hit -> Goes directly to Cache
         $display("\n--- TEST 2: Read Hit ---");
+        snap();
         cpu_read(40'h00_0820_0008);
+        expect_mv("TEST 2 read hit", 0, 0);
 
         // TEST 3: Write Hit -> Goes directly to cache, marks dirty
         $display("\n--- TEST 3: Write Hit (Marking Dirty) ---");
@@ -256,7 +295,9 @@ module tb_cache_filter();
 
         // TEST 4: Read Miss (Dirty) -> Triggers Evict, then Fetch
         $display("\n--- TEST 4: Read Miss (Dirty Line) ---");
+        snap();
         cpu_read(40'h01_0820_0000); // Same Index (1), New Tag (2)
+        expect_mv("TEST 4 dirty miss", 1, 1);
 
         // TEST 5: Mutual Exclusion (Race Condition)
         $display("\n--- TEST 5: Mutual Exclusion (Simultaneous Read/Write Miss) ---");
@@ -279,7 +320,9 @@ module tb_cache_filter();
         // Invalidate a multi-page range [Index=49..51, Tag=5] covering Index=50
         cpu_invalidate({4'd5, 9'd49, 21'd0}, {4'd5, 9'd51, 21'd0});
         $display("[%0t] Expect a MISS/Fetch below - line was invalidated", $time);
+        snap();
         cpu_read({4'd5, 9'd50, 21'd0});
+        expect_mv("TEST 6 read after invalidation", 1, 0);
 
         // TEST 7: External Invalidation - index collision, tag mismatch
         $display("\n--- TEST 7: External Invalidation (Tag Mismatch Not Invalidated) ---");
@@ -287,7 +330,9 @@ module tb_cache_filter();
         // Same index but a different tag (8) - must NOT touch the Tag=7 entry
         cpu_invalidate({4'd8, 9'd60, 21'd0}, {4'd8, 9'd60, 21'd0});
         $display("[%0t] Expect a HIT below - Index=60 still holds Tag=7", $time);
+        snap();
         cpu_read({4'd7, 9'd60, 21'd0});
+        expect_mv("TEST 7 tag mismatch not invalidated", 0, 0);
 
         // TEST 8: External Invalidation - malformed range (start after end)
         $display("\n--- TEST 8: External Invalidation (Malformed Range Guard) ---");
@@ -297,9 +342,56 @@ module tb_cache_filter();
         // leave the tag ram untouched
         cpu_invalidate({4'd9, 9'd71, 21'd0}, {4'd9, 9'd69, 21'd0});
         $display("[%0t] Expect a HIT below - malformed range must be a no-op", $time);
+        snap();
         cpu_read({4'd9, 9'd70, 21'd0});
+        expect_mv("TEST 8 malformed range", 0, 0);
 
-        $display("\n[%0t] ALL TESTS COMPLETED SUCCESSFULLY.", $time);
+        // TEST 9 (a): stale valid+dirty tag in the last set survives into a reset. The reset walk reaches it last; an
+        // AR to it, valid from the first cycle after the reset release, must miss (clean miss: no eviction of the stale line).
+        $display("\n--- TEST 9: stale tag in set NUM_SETS-1 across a reset ---");
+        dut.tag_ram[NUM_SETS-1].valid = 1'b1;
+        dut.tag_ram[NUM_SETS-1].dirty = 1'b1;
+        dut.tag_ram[NUM_SETS-1].tag   = TAG_BITS'(6);
+        @(posedge aclk); aresetn = 0;
+        repeat (5) @(posedge aclk);
+        aresetn = 1;
+        snap();
+        cpu_read({TAG_BITS'(6), INDEX_BITS'(NUM_SETS-1), {OFFSET_BITS{1'b0}}});
+        expect_mv("TEST 9 stale tag cleared by the reset walk", 1, 0);
+
+        // TEST 10 (b): write hit, then an AR to the same set with another tag right after: the dirty update of the write
+        // must be visible to the lookup (eviction)
+        $display("\n--- TEST 10: write hit then read of the same set, other tag ---");
+        cpu_write({4'd1, 9'd300, 21'd0}, 512'h1);               // miss -> fetch, line dirty
+        snap();
+        cpu_write({4'd1, 9'd300, 21'd8}, 512'h2);               // hit, dirty update
+        cpu_read ({4'd2, 9'd300, 21'd0});                        // back to back: must evict the dirty line, then fetch
+        expect_mv("TEST 10 write hit + read other tag", 1, 1);
+
+        // TEST 11 (c): flush range wrapping past NUM_SETS (index 100 is visited by the first page and by the last one),
+        // with dirty lines at both pages of that index (one at a time) and just around it. A dirty line dropped by
+        // the invalidation must not be written back later.
+        $display("\n--- TEST 11: flush range wrapping past NUM_SETS, dirty lines at both pages of one index ---");
+        for (int run = 0; run < 2; run++) begin
+            // run 0: dirty line {tag 4, idx 100} (page visited last), run 1: {tag 3, idx 100} (page visited first)
+            cpu_write({(run == 0) ? 4'd4 : 4'd3, 9'd100, 21'd0}, 512'h10);
+            cpu_write({4'd3, 9'd101, 21'd0}, 512'h11);          // in range, first pass
+            cpu_write({4'd4, 9'd99,  21'd0}, 512'h12);          // in range, second pass
+            cpu_write({4'd5, 9'd200, 21'd0}, 512'h13);          // outside the range
+            snap();
+            cpu_invalidate({4'd3, 9'd100, 21'd0}, {4'd4, 9'd100, 21'd0});
+            // the three covered lines are gone and clean (no eviction), the outside one is still there
+            cpu_read({(run == 0) ? 4'd4 : 4'd3, 9'd100, 21'd0});
+            cpu_read({4'd3, 9'd101, 21'd0});
+            cpu_read({4'd4, 9'd99,  21'd0});
+            expect_mv($sformatf("TEST 11 run %0d covered lines invalidated, no write-back", run), 3, 0);
+            snap();
+            cpu_read({4'd5, 9'd200, 21'd0});
+            expect_mv($sformatf("TEST 11 run %0d line outside the range kept", run), 0, 0);
+        end
+
+        $display("\n[%0t] ALL TESTS COMPLETED, %0d check errors.", $time, err_cnt);
+        if (err_cnt == 0) $display("TEST PASSED"); else $display("TEST FAILED");
         $finish;
     end
 

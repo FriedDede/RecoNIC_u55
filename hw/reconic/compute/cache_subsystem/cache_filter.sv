@@ -148,25 +148,33 @@ module cache_filter #(
     logic [INDEX_BITS-1:0]  read_req_index , write_req_index;
     logic [TAG_BITS-1:0]    read_req_tag , write_req_tag;
 
-    typedef enum logic [2:0] {
-        IDLE,
-        CHECK_TAG,
+    // TAG_WAIT: the tag RAM read has 2 cycles of latency (BRAM + output
+    // register): the accept cycle issues the read, TAG_WAIT absorbs the extra
+    // cycle. IDLE stays 0 (tb_dpa_lane compares r_state/w_state with 0).
+    typedef enum logic [3:0] {
+        IDLE           = 4'd0,
+        CHECK_TAG      = 4'd1,
 
-        EVICT_OLD_PAGE,
-        WAIT_EVICT,
+        EVICT_OLD_PAGE = 4'd2,
+        WAIT_EVICT     = 4'd3,
 
-        FETCH_PAGE,
-        WAIT_MEM,
+        FETCH_PAGE     = 4'd4,
+        WAIT_MEM       = 4'd5,
 
-        ACCESS_CACHE,
-        WAIT_CACHE
-        
+        ACCESS_CACHE   = 4'd6,
+        WAIT_CACHE     = 4'd7,
+
+        TAG_WAIT       = 4'd8
     } state_t;
 
+    // READY stays 1 (tb_dpa_lane monitors tag_ram_state == 2'd1).
+    // FLUSH_DRAIN: empties the flush read-modify-write pipeline before
+    // invalid_done, so the last tag write has landed in the RAM.
     typedef enum logic [1:0] {
-        RESET,
-        READY,
-        FLUSHING
+        RESET       = 2'd0,
+        READY       = 2'd1,
+        FLUSHING    = 2'd2,
+        FLUSH_DRAIN = 2'd3
     } tag_ram_state_t;
 
     // tag ram reset fsm
@@ -181,6 +189,13 @@ module cache_filter #(
 
     state_t r_state, r_next_state;
     state_t w_state, w_next_state;
+
+    // AR/AW arbitration: both FSMs would otherwise accept a request in the
+    // same cycle and run CHECK_TAG on the same tag RAM set concurrently (a
+    // write hit racing a read miss that evicts/refills the same line).
+    // Exactly one of them is granted; on a tie the one not served last wins.
+    logic ar_grant, aw_grant;   // request granted this cycle (when its FSM accepts)
+    logic prefer_w_q;           // 1: the read was served last, the write wins a tie
 
     // update tags
     logic r_update_tag, w_update_tag;
@@ -225,54 +240,103 @@ module cache_filter #(
     logic [INDEX_BITS-1:0] flush_index;
     assign {flush_tag, flush_index} = flush_page;
 
-    // Tag RAM writes: kept out of the reset process below. Inside it, the
-    // array (never itself cleared by aresetn) would have to hold its value
-    // while reset is asserted, putting aresetn in the enable of every tag bit.
-    // Once aresetn has been sampled, tag_ram_state is RESET and this only
-    // clears entry tag_ram_reset_i (= 0); any other write during reset is
-    // wiped by the reset walk that follows.
-    always_ff @(posedge aclk) begin : tag_ram_write
-        case (tag_ram_state)
-            RESET: begin
-                // Clear one line per cycle
-                tag_ram[tag_ram_reset_i].valid <= 0;
-                tag_ram[tag_ram_reset_i].dirty <= 0;
-                tag_ram[tag_ram_reset_i].tag   <= '0;
-            end
-            READY: begin
-                // READ FSM Updates
-                if (r_invalid_tag) begin
-                    tag_ram[read_req_index].valid <= 0;
-                end
-                if (r_update_tag) begin
-                    tag_ram[read_req_index].tag   <= read_req_tag;
-                    tag_ram[read_req_index].valid <= 1;
-                    tag_ram[read_req_index].dirty <= 0;
-                end
+    // Tag RAM: inferred simple dual port BRAM. One write port fed by a
+    // registered request (tag_wr_*_q: decided in cycle t, written at the end of
+    // t+1) and one read port with 2 cycles of latency (tag_rd_q = BRAM output,
+    // tag_rdata = output register). The write request is the only way into the
+    // array: reset walk, flush and the FSM tag updates all go through it.
+    logic                  tag_wr_en_q, tag_wr_en_d;
+    logic [INDEX_BITS-1:0] tag_wr_addr_q, tag_wr_addr_d;
+    cache_tag_t            tag_wr_data_q, tag_wr_data_d;
+    logic [INDEX_BITS-1:0] tag_rd_addr;
+    cache_tag_t            tag_rd_q, tag_rdata;
 
-                // WRITE FSM Updates
-                if (w_invalid_tag) begin
-                    tag_ram[write_req_index].valid <= 0;
-                end
-                if (w_update_tag) begin
-                    tag_ram[write_req_index].tag   <= write_req_tag;
-                    tag_ram[write_req_index].valid <= 1;
-                    tag_ram[write_req_index].dirty <= 0;
-                end
-                if (w_tag_as_dirty) begin
-                    tag_ram[write_req_index].dirty <= 1;
-                end
-            end
-            FLUSHING: begin
-                // Only invalidate the set at this page's index if its stored
-                // tag actually matches this page's tag - the set may well be
-                // holding an unrelated page.
-                if (tag_ram[flush_index].valid && tag_ram[flush_index].tag == flush_tag) begin
-                    tag_ram[flush_index].valid <= 0;
-                end
-            end
-            default: ;
-        endcase
+    // flush read-modify-write pipeline: page read at stage 0 (FLUSHING cycle),
+    // tag_rdata at stage 2, write request decided at stage 2
+    logic                  fl_v1_q, fl_v2_q;
+    logic [TAG_BITS-1:0]   fl_tag1_q, fl_tag2_q;
+    logic [INDEX_BITS-1:0] fl_idx1_q, fl_idx2_q;
+    logic                  flush_hit;
+
+    // Read address: the flush walk, else the AW or AR index (the one that
+    // fires when the FSM accepts, see ar_grant/aw_grant). Equals the index of
+    // the accepted request in the accept cycle; tag_rdata is valid 2 cycles
+    // later (the accepting FSM sits in TAG_WAIT, then CHECK_TAG).
+    always_comb begin : tag_rd_addr_mux
+        if (tag_ram_state == FLUSHING)
+            tag_rd_addr = flush_index;
+        else if (s_axi_awvalid && (!s_axi_arvalid || prefer_w_q))
+            tag_rd_addr = s_axi_awaddr[OFFSET_BITS +: INDEX_BITS];
+        else
+            tag_rd_addr = s_axi_araddr[OFFSET_BITS +: INDEX_BITS];
+    end
+
+    // BRAM template: write in one always_ff, read (2 stages, the second is
+    // the BRAM output register) in another; no reset on the array
+    always_ff @(posedge aclk) begin : tag_ram_wr
+        if (tag_wr_en_q) tag_ram[tag_wr_addr_q] <= tag_wr_data_q;
+    end
+
+    always_ff @(posedge aclk) begin : tag_ram_rd
+        tag_rd_q  <= tag_ram[tag_rd_addr];
+        tag_rdata <= tag_rd_q;
+    end
+
+    assign flush_hit = tag_rdata.valid && (tag_rdata.tag == fl_tag2_q);
+
+    // Write request, priority: reset walk, flush, then the FSM updates (the
+    // two FSMs are never active together). Address and data are selected by
+    // state, only the enable depends on the hit compare.
+    always_comb begin : tag_wr_req
+        tag_wr_addr_d = (w_state != IDLE) ? write_req_index : read_req_index;
+        // CHECK_TAG miss: clear valid only, keep dirty and tag (eviction address)
+        tag_wr_data_d = cache_tag_t'({1'b0, tag_rdata.dirty, tag_rdata.tag});
+        if (tag_ram_state == RESET) begin
+            tag_wr_addr_d = tag_ram_reset_i;
+            tag_wr_data_d = '0;
+        end else if (fl_v2_q) begin
+            // flush: clear valid and dirty (invalidation drops the line: no later write-back)
+            tag_wr_addr_d = fl_idx2_q;
+            tag_wr_data_d = cache_tag_t'({1'b0, 1'b0, tag_rdata.tag});
+        end else if (r_state == WAIT_MEM) begin
+            tag_wr_data_d = cache_tag_t'({1'b1, 1'b0, read_req_tag});
+        end else if (w_state == WAIT_MEM) begin
+            tag_wr_data_d = cache_tag_t'({1'b1, 1'b0, write_req_tag});
+        end else if (w_state == ACCESS_CACHE) begin
+            // dirty update: entry is {valid, write_req_tag} here, write the full word
+            tag_wr_data_d = cache_tag_t'({1'b1, 1'b1, write_req_tag});
+        end
+
+        tag_wr_en_d = (tag_ram_state == RESET) || (fl_v2_q && flush_hit) ||
+                      r_invalid_tag || r_update_tag ||
+                      w_invalid_tag || w_update_tag || w_tag_as_dirty;
+    end
+
+    always_ff @(posedge aclk) begin : tag_wr_req_en_reg
+        if (!aresetn) tag_wr_en_q <= 1'b0;
+        else          tag_wr_en_q <= tag_wr_en_d;
+    end
+
+    always_ff @(posedge aclk) begin : tag_wr_req_reg
+        tag_wr_addr_q <= tag_wr_addr_d;
+        tag_wr_data_q <= tag_wr_data_d;
+    end
+
+    always_ff @(posedge aclk) begin : flush_pipe_v
+        if (!aresetn) begin
+            fl_v1_q <= 1'b0;
+            fl_v2_q <= 1'b0;
+        end else begin
+            fl_v1_q <= (tag_ram_state == FLUSHING);
+            fl_v2_q <= fl_v1_q;
+        end
+    end
+
+    always_ff @(posedge aclk) begin : flush_pipe_d
+        fl_tag1_q <= flush_tag;
+        fl_idx1_q <= flush_index;
+        fl_tag2_q <= fl_tag1_q;
+        fl_idx2_q <= fl_idx1_q;
     end
 
     // Tag RAM control: reset walk, external invalidation (flush) walk
@@ -323,11 +387,19 @@ module cache_filter #(
                     // Step through page numbers (the {tag, index} pair) in
                     // [invalid_address_start, invalid_address_end] instead of
                     // every tag ram entry, so a narrow range finishes fast.
+                    // The last page goes to FLUSH_DRAIN: invalid_done only
+                    // after its read-modify-write has left the pipeline.
                     if (flush_page == flush_page_end) begin
-                        tag_ram_state    <= READY;
-                        invalid_done_reg <= 1;
+                        tag_ram_state <= FLUSH_DRAIN;
                     end else begin
                         flush_page <= flush_page + 1;
+                    end
+                end
+
+                FLUSH_DRAIN: begin
+                    if (!fl_v1_q && !fl_v2_q) begin
+                        tag_ram_state    <= READY;
+                        invalid_done_reg <= 1;
                     end
                 end
 
@@ -375,17 +447,25 @@ module cache_filter #(
         end
     end : read_address_reg
 
+    // The tag RAM read of the accepted request is in tag_rdata in CHECK_TAG;
+    // keep the line for the eviction address of the page mover
     always_ff @(posedge aclk) begin : r_tag_read
-        // Only read from RAM when we have a valid request in IDLE
         if (!aresetn) read_current_line <= '0;
-
-        if (r_state == IDLE && s_axi_arvalid) 
-            read_current_line <= tag_ram[s_axi_araddr[OFFSET_BITS +: INDEX_BITS]];
+        else if (r_state == CHECK_TAG) read_current_line <= tag_rdata;
     end
 
-    // Hit Detection read
+    // Hit Detection read (valid in CHECK_TAG)
     always_comb begin : r_tag_is_hit
-        read_is_hit = (read_current_line.valid && (read_current_line.tag == read_req_tag));
+        read_is_hit = (tag_rdata.valid && (tag_rdata.tag == read_req_tag));
+    end
+
+    assign ar_grant = !s_axi_awvalid || !prefer_w_q;
+    assign aw_grant = !s_axi_arvalid ||  prefer_w_q;
+
+    always_ff @(posedge aclk or negedge aresetn) begin : req_arb
+        if (!aresetn) prefer_w_q <= 1'b0;
+        else if (s_axi_arvalid && s_axi_arready) prefer_w_q <= 1'b1;
+        else if (s_axi_awvalid && s_axi_awready) prefer_w_q <= 1'b0;
     end
 
     // read fsm
@@ -403,22 +483,29 @@ module cache_filter #(
                 // !invalid_valid also blocks accepting a new AR the very
                 // cycle a flush is requested, closing the race against the
                 // tag_ram_state READY->FLUSHING transition below.
-                if (w_state == IDLE && tag_ram_state == READY && !invalid_valid) begin
+                // !tag_wr_en_q: a tag write is still pending (only the first
+                // READY cycle after the reset walk); the lookup would miss it.
+                if (w_state == IDLE && tag_ram_state == READY && !invalid_valid && ar_grant && !tag_wr_en_q) begin
                     s_axi_arready = 1; // Ready to accept new address
                     if (s_axi_arvalid) begin
-                        r_next_state = CHECK_TAG;
+                        r_next_state = TAG_WAIT;
                     end else begin
                         r_next_state = IDLE;
                     end
                 end
             end
 
+            TAG_WAIT: begin
+                // tag RAM read in flight (2 cycle latency)
+                r_next_state = CHECK_TAG;
+            end
+
             CHECK_TAG: begin
-                // One cycle latency for BRAM read to settle
+                // tag_rdata holds the tag RAM entry of the request
                 if (read_is_hit) r_next_state = ACCESS_CACHE;
                 else  begin
                     r_invalid_tag = 1;
-                    if (read_current_line.dirty) begin
+                    if (tag_rdata.dirty) begin
                         r_next_state = EVICT_OLD_PAGE;
                     end else begin
                         r_next_state = FETCH_PAGE;
@@ -504,16 +591,13 @@ module cache_filter #(
     end : write_address_reg
 
     always_ff @(posedge aclk) begin : w_tag_read
-        // Only read from RAM when we have a valid request in IDLE
         if (!aresetn) write_current_line <= '0;
-
-        if (w_state == IDLE && s_axi_awvalid) 
-            write_current_line <= tag_ram[s_axi_awaddr[OFFSET_BITS +: INDEX_BITS]];
+        else if (w_state == CHECK_TAG) write_current_line <= tag_rdata;
     end
 
-    // Hit Detection write
+    // Hit Detection write (valid in CHECK_TAG)
     always_comb begin : w_tag_is_hit
-        write_is_hit = (write_current_line.valid && (write_current_line.tag == write_req_tag));
+        write_is_hit = (tag_rdata.valid && (tag_rdata.tag == write_req_tag));
     end
 
     // write fsm
@@ -527,23 +611,28 @@ module cache_filter #(
         case (w_state)
             IDLE: begin
                 // see matching comment in the read fsm's IDLE state
-                if (r_state == IDLE && tag_ram_state == READY && !invalid_valid) begin
+                if (r_state == IDLE && tag_ram_state == READY && !invalid_valid && aw_grant && !tag_wr_en_q) begin
                     // Ready to accept new aw address
-                    s_axi_awready = 1; 
+                    s_axi_awready = 1;
                     if (s_axi_awvalid) begin
-                        w_next_state = CHECK_TAG;
+                        w_next_state = TAG_WAIT;
                     end else begin
                         w_next_state = IDLE;
                     end
-                end   
+                end
+            end
+
+            TAG_WAIT: begin
+                // tag RAM read in flight (2 cycle latency)
+                w_next_state = CHECK_TAG;
             end
 
             CHECK_TAG: begin
-                // One cycle latency for BRAM read to settle
+                // tag_rdata holds the tag RAM entry of the request
                 if (write_is_hit) w_next_state = ACCESS_CACHE;
                 else  begin
                     w_invalid_tag = 1;
-                    if (write_current_line.dirty) begin
+                    if (tag_rdata.dirty) begin
                         w_next_state = EVICT_OLD_PAGE;
                     end else begin
                         w_next_state = FETCH_PAGE;
@@ -727,5 +816,79 @@ module cache_filter #(
         end
     
     end
+
+`ifndef SYNTHESIS
+// ------------------------------------------------------------------------------------------------------------------
+// Simulation-only checks
+// ------------------------------------------------------------------------------------------------------------------
+
+    initial begin
+        // flush read-modify-write: same index again after >= 4 pages (the write lands 3 cycles after the read)
+        assert (NUM_SETS >= 4) else $error("cache_filter: NUM_SETS=%0d < 4 breaks the flush pipeline", NUM_SETS);
+    end
+
+    // Shadow tag array with the previous immediate-write semantics (tag
+    // update visible the cycle after the FSM/flush decision, flush compare in
+    // place). tag_rdata must equal the shadow entry when the FSM looks at it.
+    cache_tag_t sh_ram [NUM_SETS-1:0];
+
+    always @(posedge aclk) begin : shadow_tag_ram
+        case (tag_ram_state)
+            RESET: begin
+                sh_ram[tag_ram_reset_i] <= '0;
+            end
+            READY: begin
+                if (r_invalid_tag) sh_ram[read_req_index].valid <= 0;
+                if (r_update_tag) begin
+                    sh_ram[read_req_index].tag   <= read_req_tag;
+                    sh_ram[read_req_index].valid <= 1;
+                    sh_ram[read_req_index].dirty <= 0;
+                end
+                if (w_invalid_tag) sh_ram[write_req_index].valid <= 0;
+                if (w_update_tag) begin
+                    sh_ram[write_req_index].tag   <= write_req_tag;
+                    sh_ram[write_req_index].valid <= 1;
+                    sh_ram[write_req_index].dirty <= 0;
+                end
+                if (w_tag_as_dirty) sh_ram[write_req_index].dirty <= 1;
+            end
+            FLUSHING: begin
+                if (sh_ram[flush_index].valid && sh_ram[flush_index].tag == flush_tag) begin
+                    sh_ram[flush_index].valid <= 0;
+                    sh_ram[flush_index].dirty <= 0;
+                end
+            end
+            default: ;
+        endcase
+    end
+
+    always @(posedge aclk) begin : shadow_check
+        if (aresetn) begin
+            if (r_state == CHECK_TAG && tag_rdata !== sh_ram[read_req_index])
+                $error("cache_filter: AR lookup idx %0d: tag_rdata %h != shadow %h", read_req_index, tag_rdata, sh_ram[read_req_index]);
+            if (w_state == CHECK_TAG && tag_rdata !== sh_ram[write_req_index])
+                $error("cache_filter: AW lookup idx %0d: tag_rdata %h != shadow %h", write_req_index, tag_rdata, sh_ram[write_req_index]);
+        end
+    end
+
+    logic ar_fire, aw_fire;
+    assign ar_fire = s_axi_arvalid && s_axi_arready;
+    assign aw_fire = s_axi_awvalid && s_axi_awready;
+
+    // no lookup while a tag write is pending (no bypass in the tag RAM path)
+    a_no_accept_wr_pending: assert property (@(posedge aclk) disable iff (!aresetn)
+        (ar_fire || aw_fire) |-> !tag_wr_en_q);
+    // AR and AW are never accepted in the same cycle
+    a_no_dual_accept: assert property (@(posedge aclk) disable iff (!aresetn)
+        !(ar_fire && aw_fire));
+    // the two FSMs are never active together
+    a_fsm_excl: assert property (@(posedge aclk) disable iff (!aresetn)
+        $onehot0({r_state != IDLE, w_state != IDLE}));
+    // the read address mux follows the accepted request
+    a_rd_addr_ar: assert property (@(posedge aclk) disable iff (!aresetn)
+        ar_fire |-> (tag_rd_addr == s_axi_araddr[OFFSET_BITS +: INDEX_BITS]));
+    a_rd_addr_aw: assert property (@(posedge aclk) disable iff (!aresetn)
+        aw_fire |-> (tag_rd_addr == s_axi_awaddr[OFFSET_BITS +: INDEX_BITS]));
+`endif
 
 endmodule

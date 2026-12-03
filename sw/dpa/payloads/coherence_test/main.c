@@ -1,0 +1,182 @@
+/* DPA coherence payload (spec F9 / F7b / F11): the CE reads the bytes the packet writer (PW) just wrote
+ * through the lane cache, transforms them in place and posts the packet on the TX ring.
+ *
+ * For every VALID RX entry (packet of `len` bytes at buf, any target_cache mode 00/01/11):
+ *   1. flush the CE D$ (VexRiscv write-through D$, 32 B lines, not coherent with the PW),
+ *   2. read all bytes, checksum  s1 += b; s2 += s1  (uint32 arithmetic, LE byte order)  chk = s2 ^ (s1 << 7) ^ len,
+ *   3. write in place (order matters, the testbench model in tb_dpa_lane_tests.svh coh_xform replays it):
+ *        word  buf[4..7]   = chk                      (header line)
+ *        byte  buf[8]      = seq[7:0],  buf[9] = seq[15:8]
+ *        byte  buf[16..23] ^= 0x5A                    (read-modify-write, header line)
+ *        for off in {63,127,255,511,1023} with off+1 < len: buf[off] ^= 0x11, buf[off+1] ^= 0x22  (line boundaries)
+ *        buf[len/2] ^= 0xFF ; buf[len-1] = ~buf[len-1]                                            (middle, tail)
+ *   4. read the touched bytes back (D$ hits), flush the D$, read them again through the cache: mismatch -> job err++
+ *   5. optional: read conf_lines lines that alias (same set, other tag) the packet's lines in the 32 KB cache
+ *      (read-miss evictions of dirty lines while the PW keeps writing),
+ *   6. post TX (same buffer, len).  seq counts handled packets from 0.
+ *
+ * Job area (host writes before GO, CE view 0x1000_0080): [0] base [1] stride [2] nbuf [3] cap [4] conf_lines
+ *   [5] err (CE) [6] handled (CE).  BUF(i) = base + (i % nbuf) * stride. base/stride are multiples of DPA_CACHE_LINE.
+ */
+#include "dpa_desc_map.h"
+
+#define JOB(n)     (((volatile uint32_t *)(DESC_BASE + DESC_JOB_OFFSET))[n])
+#define J_BASE     0
+#define J_STRIDE   1
+#define J_NBUF     2
+#define J_CAP      3
+#define J_CONF     4
+#define J_ERR      5
+#define J_DONE     6
+
+#define CONF_BASE  0x88000000u        /* 32 KB aligned, never used as a packet buffer */
+#define CACHE_SPAN 0x8000u            /* lane cache size: same set = same address mod 32 KB */
+
+static uint32_t pending[DESC_RING_ENTRIES / 32u];
+#define PEND_GET(i)  ((pending[(i) >> 5] >> ((i) & 31u)) & 1u)
+#define PEND_SET(i)  (pending[(i) >> 5] |=  (1u << ((i) & 31u)))
+#define PEND_CLR(i)  (pending[(i) >> 5] &= ~(1u << ((i) & 31u)))
+
+/* VexRiscv D$ management instruction (funct3 = 101, rs1 = x0): invalidate the whole D$ */
+/* FLUSH_MODE (build-time, -DFLUSH_MODE=n): 
+ * 1 = whole-D$ invalidate (rs1 = x0, 256 line walk),
+ * 2 = single-line invalidate (rs1 = address, VexRiscv lineId = rs1 >> 5, index bits only) of exactly the lines the CE reads,
+ * 0 = no flush (timing experiments only: the data is wrong). 
+ * */
+#ifndef FLUSH_MODE
+#define FLUSH_MODE 2
+#endif
+
+static inline void dflush(void)
+{
+#if FLUSH_MODE == 1
+    __asm__ volatile (".word 0x0000500F" ::: "memory");
+#endif
+}
+
+/* single-line form: same encoding with the rs1 field set (i-type, opcode MISC-MEM 0x0F, funct3 5, rs1 = line address) */
+static inline void dflush_line(uint32_t a)
+{
+#if FLUSH_MODE == 2
+    __asm__ volatile (".insn i 0x0F, 5, x0, %0, 0" :: "r"(a) : "memory");
+#endif
+}
+
+static inline void dflush_range(uint32_t a, uint32_t len)
+{
+#if FLUSH_MODE == 2
+    uint32_t e = (a + len + 31u) & ~31u;
+    for (a &= ~31u; a < e; a += 32u) dflush_line(a);
+#endif
+}
+
+static uint32_t base, stride, nbuf, cap, conf_lines, seq;
+
+static uint32_t buf_of(uint32_t i) { return base + (i % nbuf) * stride; }
+
+static void handle(uint32_t i, uint32_t len)
+{
+    volatile uint8_t  *b8  = (volatile uint8_t *)buf_of(i);
+    volatile uint32_t *b32 = (volatile uint32_t *)buf_of(i);
+    uint32_t s1 = 0, s2 = 0, chk, k, n4 = len >> 2;
+    uint32_t offs[40], vals[40], nt = 0;
+
+    dflush();
+    dflush_range((uint32_t)(uintptr_t)b8, len);      /* b8: buf_of(i) computed once (the modulo is a ~35 cycle DIV on the core) */
+    for (k = 0; k < n4; k++) {
+        uint32_t w = b32[k];
+        s1 += w & 0xFFu;         s2 += s1;
+        s1 += (w >> 8) & 0xFFu;  s2 += s1;
+        s1 += (w >> 16) & 0xFFu; s2 += s1;
+        s1 += w >> 24;           s2 += s1;
+    }
+    for (k = n4 << 2; k < len; k++) { s1 += b8[k]; s2 += s1; }
+    chk = s2 ^ (s1 << 7) ^ len;
+
+    b32[1] = chk;
+    b8[8]  = (uint8_t)seq;
+    b8[9]  = (uint8_t)(seq >> 8);
+    for (k = 16; k < 24; k++) b8[k] ^= 0x5A;
+    {
+        static const uint16_t bnd[5] = {63, 127, 255, 511, 1023};
+        for (k = 0; k < 5; k++)
+            if ((uint32_t)bnd[k] + 1u < len) { b8[bnd[k]] ^= 0x11; b8[bnd[k] + 1u] ^= 0x22; }
+    }
+    b8[len >> 1] ^= 0xFF;
+    b8[len - 1u] = (uint8_t)~b8[len - 1u];
+
+    /* touched offsets: final values from the D$ copy, then compare against the bytes re-read from the cache */
+    offs[nt++] = 4; offs[nt++] = 5; offs[nt++] = 6; offs[nt++] = 7; offs[nt++] = 8; offs[nt++] = 9;
+    for (k = 16; k < 24; k++) offs[nt++] = k;
+    {
+        static const uint16_t bnd[5] = {63, 127, 255, 511, 1023};
+        for (k = 0; k < 5; k++)
+            if ((uint32_t)bnd[k] + 1u < len) { offs[nt++] = bnd[k]; offs[nt++] = bnd[k] + 1u; }
+    }
+    offs[nt++] = len >> 1; offs[nt++] = len - 1u;
+    for (k = 0; k < nt; k++) vals[k] = b8[offs[k]];
+    __asm__ volatile ("fence rw,rw" ::: "memory");
+    dflush();
+#if FLUSH_MODE == 2
+    {
+        uint32_t last = 0xFFFFFFFFu, a;
+        for (k = 0; k < nt; k++) {
+            a = ((uint32_t)(uintptr_t)b8 + offs[k]) & ~31u;
+            if (a != last) { dflush_line(a); last = a; }
+        }
+    }
+#endif
+    for (k = 0; k < nt; k++)
+        if (b8[offs[k]] != vals[k]) JOB(J_ERR) = JOB(J_ERR) + 1u;
+
+    if (conf_lines) {
+        volatile uint32_t *c;
+        uint32_t t, j;
+        for (j = 0; j < conf_lines; j++)
+            for (t = 1; t <= 2; t++) {
+                c = (volatile uint32_t *)(CONF_BASE + t * CACHE_SPAN + ((buf_of(i) + j * 64u) & (CACHE_SPAN - 1u)));
+                (void)*c;
+            }
+    }
+
+    seq++;
+    JOB(J_DONE) = seq;
+    dpa_tx_post(i, buf_of(i), len);
+}
+
+int main(void)
+{
+    uint32_t i;
+
+    base = JOB(J_BASE); stride = JOB(J_STRIDE); nbuf = JOB(J_NBUF); cap = JOB(J_CAP); conf_lines = JOB(J_CONF);
+    seq = 0;
+    for (i = 0; i < DESC_RING_ENTRIES; i++)
+        dpa_rx_arm(i, buf_of(i), cap);
+
+    for (;;) {
+        for (i = 0; i < DESC_RING_ENTRIES; i++) {
+            volatile dpa_desc_t *rx = DPA_RX_DESC(i);
+            volatile dpa_desc_t *tx = DPA_TX_DESC(i);
+            uint32_t rtag = rx->tag;
+
+            if (!PEND_GET(i)) {
+                if (rtag == DESC_TAG_VALID) {
+                    uint32_t len = rx->len;
+                    __asm__ volatile ("fence rw,rw" ::: "memory");
+                    handle(i, len);
+                    PEND_SET(i);
+                } else if (rtag == DESC_TAG_INVALID) {
+                    dpa_tx_post(i, buf_of(i), 0);
+                    PEND_SET(i);
+                }
+            } else {
+                uint32_t ttag = tx->tag;
+                if (ttag == DESC_TAG_FREE || ttag == DESC_TAG_INVALID) {
+                    dpa_rx_arm(i, buf_of(i), cap);
+                    PEND_CLR(i);
+                }
+            }
+        }
+    }
+    return 0;
+}

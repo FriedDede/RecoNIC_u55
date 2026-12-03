@@ -5,8 +5,10 @@
 
 module dpa_wrapper
   import axi_pkg::*;
-  import dpa_pkg::*; 
+  import dpa_pkg::*;
+  import metadata_pkg::*;
 # (
+  parameter int unsigned N_LANES = dpa_pkg::N_LANES,
   parameter AXIL_ADDR_WIDTH  = 12,
   parameter AXIL_DATA_WIDTH  = 32,
   parameter AXIS_DATA_WIDTH  = 512,
@@ -32,6 +34,22 @@ module dpa_wrapper
   
    // master AXI interface for device memory access
   AXI_BUS.Master m_axi_dram [N_LANES -1 : 0],
+
+  // packet stream from the RX pipeline (axis_aclk), tuser_size = packet bytes (first beat)
+  input                          s_axis_rx_tvalid,
+  input  [AXIS_DATA_WIDTH-1:0]   s_axis_rx_tdata,
+  input  [AXIS_KEEP_WIDTH-1:0]   s_axis_rx_tkeep,
+  input                          s_axis_rx_tlast,
+  input  [15:0]                  s_axis_rx_tuser_size,
+  output                         s_axis_rx_tready,
+
+  // packet stream to the TX path (axis_aclk)
+  output                         m_axis_tx_tvalid,
+  output [AXIS_DATA_WIDTH-1:0]   m_axis_tx_tdata,
+  output [AXIS_KEEP_WIDTH-1:0]   m_axis_tx_tkeep,
+  output                         m_axis_tx_tlast,
+  output [15:0]                  m_axis_tx_tuser_size,
+  input                          m_axis_tx_tready,
  
   input          axil_aclk,
   input          axil_rstn,
@@ -50,16 +68,16 @@ module dpa_wrapper
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 localparam int unsigned LANE_W     = dpa_pkg::DESC_MEM_ADDR_WIDTH;
-localparam int unsigned N_DEMUX    = dpa_pkg::N_LANES + 1;          // lanes + DECERR port
+localparam int unsigned N_DEMUX    = N_LANES + 1;          // lanes + DECERR port
 localparam int unsigned DEMUX_SEL_W = $clog2(N_DEMUX);
-localparam int unsigned ERR_PORT   = dpa_pkg::N_LANES;
+localparam int unsigned ERR_PORT   = N_LANES;
 
 typedef logic [DEMUX_SEL_W-1:0] demux_sel_t;
 
 function automatic demux_sel_t lane_sel(input logic [31:0] offset);
   logic [31-LANE_W:0] idx;
   idx = offset[31:LANE_W];
-  return (idx < dpa_pkg::N_LANES) ? demux_sel_t'(idx) : demux_sel_t'(ERR_PORT);
+  return (idx < N_LANES) ? demux_sel_t'(idx) : demux_sel_t'(ERR_PORT);
 endfunction
 
 demux_sel_t slv_aw_select_i, slv_ar_select_i;
@@ -151,15 +169,88 @@ always_ff @(posedge axil_aclk or negedge axil_rstn) begin
 end
 
 initial begin
-  assert (dpa_pkg::N_LANES >= 1 && dpa_pkg::N_LANES <= dpa_pkg::MAX_LANES)
+  assert (N_LANES >= 1 && N_LANES <= dpa_pkg::MAX_LANES)
     else $fatal(1, "dpa_wrapper: N_LANES=%0d, must be 1..%0d (64 KB CL window, 4 KB per lane)",
-                dpa_pkg::N_LANES, dpa_pkg::MAX_LANES);
-  assert (dpa_pkg::N_LANES <= dpa_pkg::MAX_HBM_LANES)
+                N_LANES, dpa_pkg::MAX_LANES);
+  assert (N_LANES <= dpa_pkg::MAX_HBM_LANES)
     else $fatal(1, "dpa_wrapper: N_LANES=%0d, at most %0d for now (one 2 GB HBM block per lane, first stack only)",
-                dpa_pkg::N_LANES, dpa_pkg::MAX_HBM_LANES);
+                N_LANES, dpa_pkg::MAX_HBM_LANES);
 end
 
-for (genvar i = 0; i < dpa_pkg::N_LANES; i++) begin : gen_lane
+// per-lane stream, metadata and reset handshakes (router / arbiter side)
+logic                       lane_rst_done [N_LANES];
+logic                       rx_tvalid     [N_LANES];
+logic [AXIS_DATA_WIDTH-1:0] rx_tdata      [N_LANES];
+logic [AXIS_KEEP_WIDTH-1:0] rx_tkeep      [N_LANES];
+logic                       rx_tlast      [N_LANES];
+logic                       rx_tready     [N_LANES];
+st_metadata                 md            [N_LANES];
+logic                       md_valid      [N_LANES];
+logic                       md_ready      [N_LANES];
+logic                       tx_tvalid     [N_LANES];
+logic [AXIS_DATA_WIDTH-1:0] tx_tdata      [N_LANES];
+logic [AXIS_KEEP_WIDTH-1:0] tx_tkeep      [N_LANES];
+logic                       tx_tlast      [N_LANES];
+logic [15:0]                tx_tuser_size [N_LANES];
+logic                       tx_tready     [N_LANES];
+
+initial begin
+  assert (AXIS_DATA_WIDTH == 512 && AXIS_KEEP_WIDTH == 64)
+    else $fatal(1, "dpa_wrapper: AXIS_DATA_WIDTH=%0d / AXIS_KEEP_WIDTH=%0d, must be 512 / 64", AXIS_DATA_WIDTH, AXIS_KEEP_WIDTH);
+end
+
+dpa_rx_router #(
+  .N_LANES         (N_LANES),
+  .AXIS_DATA_WIDTH (AXIS_DATA_WIDTH),
+  .AXIS_KEEP_WIDTH (AXIS_KEEP_WIDTH)
+) rx_router_inst (
+  .aclk              (axis_aclk),
+  .aresetn           (axis_rstn),
+
+  .s_axis_tvalid     (s_axis_rx_tvalid),
+  .s_axis_tdata      (s_axis_rx_tdata),
+  .s_axis_tkeep      (s_axis_rx_tkeep),
+  .s_axis_tlast      (s_axis_rx_tlast),
+  .s_axis_tuser_size (s_axis_rx_tuser_size),
+  .s_axis_tready     (s_axis_rx_tready),
+
+  .lane_rst_done     (lane_rst_done),
+
+  .m_axis_tvalid     (rx_tvalid),
+  .m_axis_tdata      (rx_tdata),
+  .m_axis_tkeep      (rx_tkeep),
+  .m_axis_tlast      (rx_tlast),
+  .m_axis_tready     (rx_tready),
+
+  .m_metadata        (md),
+  .m_metadata_valid  (md_valid),
+  .m_metadata_ready  (md_ready)
+);
+
+dpa_tx_arbiter #(
+  .N_LANES         (N_LANES),
+  .AXIS_DATA_WIDTH (AXIS_DATA_WIDTH),
+  .AXIS_KEEP_WIDTH (AXIS_KEEP_WIDTH)
+) tx_arbiter_inst (
+  .aclk              (axis_aclk),
+  .aresetn           (axis_rstn),
+
+  .s_axis_tvalid     (tx_tvalid),
+  .s_axis_tlast      (tx_tlast),
+  .s_axis_tdata      (tx_tdata),
+  .s_axis_tkeep      (tx_tkeep),
+  .s_axis_tuser_size (tx_tuser_size),
+  .s_axis_tready     (tx_tready),
+
+  .m_axis_tvalid     (m_axis_tx_tvalid),
+  .m_axis_tlast      (m_axis_tx_tlast),
+  .m_axis_tready     (m_axis_tx_tready),
+  .m_axis_tdata      (m_axis_tx_tdata),
+  .m_axis_tkeep      (m_axis_tx_tkeep),
+  .m_axis_tuser_size (m_axis_tx_tuser_size)
+);
+
+for (genvar i = 0; i < N_LANES; i++) begin : gen_lane
     dpa_lane #(
         .AXIL_ADDR_WIDTH(AXIL_ADDR_WIDTH),
         .AXIL_DATA_WIDTH(AXIL_DATA_WIDTH),
@@ -171,7 +262,25 @@ for (genvar i = 0; i < dpa_pkg::N_LANES; i++) begin : gen_lane
 
         .s_axil_ctrl    (axil_ctrl[i]),
         .m_axim_dram    (m_axi_dram[i]),
-        
+
+        .s_axis_rx_tvalid     (rx_tvalid[i]),
+        .s_axis_rx_tdata      (rx_tdata[i]),
+        .s_axis_rx_tkeep      (rx_tkeep[i]),
+        .s_axis_rx_tlast      (rx_tlast[i]),
+        .s_axis_rx_tready     (rx_tready[i]),
+        .metadata_in          (md[i]),
+        .metadata_in_valid    (md_valid[i]),
+        .metadata_in_ready    (md_ready[i]),
+
+        .m_axis_tx_tvalid     (tx_tvalid[i]),
+        .m_axis_tx_tdata      (tx_tdata[i]),
+        .m_axis_tx_tkeep      (tx_tkeep[i]),
+        .m_axis_tx_tlast      (tx_tlast[i]),
+        .m_axis_tx_tuser_size (tx_tuser_size[i]),
+        .m_axis_tx_tready     (tx_tready[i]),
+
+        .lane_rst_done        (lane_rst_done[i]),
+
         .axil_aclk      (axil_aclk),
         .axil_rstn      (axil_rstn),
         .axis_aclk      (axis_aclk),

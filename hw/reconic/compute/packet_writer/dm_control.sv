@@ -459,7 +459,7 @@ module dm_control #(
   // accepted, no queueing needed). The packet bytes are fanned out of the
   // shared incoming buffer into the two per-DM stream buffers below.
   // -------------------------------------------------------------------------
-  typedef enum logic [1:0] { S3_IDLE, S3_CMD, S3_PREINV, S3_STREAM } s3_state_e;
+  typedef enum logic [2:0] { S3_IDLE, S3_PREP0, S3_PREP1, S3_CMD, S3_PREINV, S3_STREAM } s3_state_e;
   s3_state_e s3_state, s3_state_next;
   s2_data_t  s3_op, s3_op_next;
   logic [21:0] bytes_sent, bytes_sent_next;
@@ -490,6 +490,7 @@ module dm_control #(
   // over [hdr_line_end, end] are invalidated too (the header lines hold
   // written-through data and must stay).
   logic needs_invalidate, mode01_payload;
+  logic needs_invalidate_d, mode01_payload_d;
   logic [31:0] inval_start32, inval_end32;
 
   // Stage 2 -> Stage 3 completion job, one per non-dropped packet, pushed
@@ -509,8 +510,15 @@ module dm_control #(
   logic      cmpl_fifo_full, cmpl_fifo_wr_en, cmpl_fifo_empty, cmpl_fifo_rd_en;
   cmpl_job_t cmpl_fifo_din, cmpl_fifo_dout;
 
-  logic [21:0] packet_size;
-  assign packet_size = s3_op.meta.payload_size + s3_op.meta.header_size;
+  // Everything below that depends only on s3_op is registered in two
+  // free-running stages (no enable, so no extra fanout). s3_op is loaded in
+  // S3_IDLE; S3_PREP0 / S3_PREP1 give the stages time to settle, so every
+  // value is stable from the first S3_CMD cycle on (+2 cycles per packet).
+  //   stage A (from s3_op):   packet_size, hdr_ext_bytes
+  //   stage B (from stage A): cache_bytes, mode01_payload, needs_invalidate,
+  //                           inval_start32/inval_end32, the room flags
+  logic [21:0] packet_size;      // stage A
+  logic [21:0] hdr_ext_bytes;    // stage A
 
   // Bytes written through the cache DM, from the buffer start. In mode 01
   // the header is extended up to the end of the cache line it ends in
@@ -519,18 +527,35 @@ module dm_control #(
   // same bytes lands. Writing every packet byte of each touched line through
   // the cache overrides whatever the fill read, so the line matches what
   // the mem DM writes and a later eviction can't put stale bytes back.
-  logic [31:0] hdr_end, hdr_line_end, hdr_ext_bytes;
-  logic [21:0] cache_bytes;
-  assign hdr_end       = s3_op.addr + {16'b0, s3_op.meta.header_size};
-  assign hdr_line_end  = (hdr_end + (CACHE_LINE_BYTES - 1)) & ~(CACHE_LINE_BYTES - 1);
-  assign hdr_ext_bytes = hdr_line_end - s3_op.addr;
-  assign cache_bytes   = (cache_full_packet || hdr_ext_bytes >= {10'b0, packet_size}) ? packet_size
-                                                                                     : hdr_ext_bytes[21:0];
+  // hdr_ext_bytes = roundup(addr + header_size, line) - addr; as the line
+  // size is a power of two this only needs the offset inside the line.
+  localparam int unsigned L_LINE_MASK = CACHE_LINE_BYTES - 1;
+  logic [21:0] hdr_off, hdr_off_end, hdr_off_end_up;
+  assign hdr_off        = 22'(s3_op.addr & 32'(L_LINE_MASK));
+  assign hdr_off_end    = hdr_off + 22'(s3_op.meta.header_size);
+  assign hdr_off_end_up = (hdr_off_end + 22'(L_LINE_MASK)) & ~22'(L_LINE_MASK);
 
-  assign mode01_payload   = cache_header && !cache_full_packet && !(hdr_ext_bytes >= {10'b0, packet_size});
-  assign needs_invalidate = (mem_only && !cache_header) || mode01_payload;
-  assign inval_start32    = mode01_payload ? hdr_line_end : s3_op.addr;
-  assign inval_end32      = s3_op.addr + {10'b0, packet_size} - 32'd1;
+  always_ff @(posedge clk) begin : s3_stage_a_ff
+    packet_size   <= s3_op.meta.payload_size + s3_op.meta.header_size;
+    hdr_ext_bytes <= hdr_off_end_up - hdr_off;
+  end : s3_stage_a_ff
+
+  logic [21:0] cache_bytes;      // stage B
+  logic        hdr_covers_pkt_q; // stage B: the line-extended header already covers the whole packet
+  logic        hdr_covers_pkt;
+  assign hdr_covers_pkt = (hdr_ext_bytes >= packet_size);
+
+  assign mode01_payload_d   = cache_header && !cache_full_packet && !hdr_covers_pkt;
+  assign needs_invalidate_d = (mem_only && !cache_header) || mode01_payload_d;
+
+  always_ff @(posedge clk) begin : s3_stage_b_ff
+    hdr_covers_pkt_q <= hdr_covers_pkt;
+    cache_bytes      <= (cache_full_packet || hdr_covers_pkt) ? packet_size : hdr_ext_bytes;
+    mode01_payload   <= mode01_payload_d;
+    needs_invalidate <= needs_invalidate_d;
+    inval_start32    <= mode01_payload_d ? (s3_op.addr + 32'(hdr_ext_bytes)) : s3_op.addr;
+    inval_end32      <= s3_op.addr + 32'(packet_size) - 32'd1;
+  end : s3_stage_b_ff
 
   logic cache_active_beat;
   logic [21:0] cache_valid_bytes;
@@ -539,6 +564,7 @@ module dm_control #(
 
   logic mem_stream_full, cache_stream_full;
   logic cache_room;   // the cache stream buffer can take this packet's cache bytes without blocking
+  logic cache_room_pkt_q, cache_room_ext_q;   // room flags for the two cache_bytes candidates (packet_size / hdr_ext_bytes)
 
 
   always_ff @(posedge clk) begin : s3_ff
@@ -614,9 +640,12 @@ module dm_control #(
           cache_cmd_done_next = 1'b0;
           preinv_done_next    = 1'b0;
           bytes_sent_next      = '0;
-          s3_state_next        = S3_CMD;
+          s3_state_next        = S3_PREP0;
         end
       end
+
+      S3_PREP0: s3_state_next = S3_PREP1;
+      S3_PREP1: s3_state_next = S3_CMD;
 
       S3_CMD: begin
         if (s3_op.drop) begin
@@ -742,7 +771,6 @@ module dm_control #(
   localparam int unsigned CACHE_ROOM_MARGIN = 4;
   localparam int unsigned CACHE_OCC_W       = $clog2(DM_STREAM_FIFO_DEPTH + 1);
   logic [CACHE_OCC_W-1:0] cache_occ;
-  logic [21:0]            cache_need_beats;
 
   always_ff @(posedge clk) begin : cache_occ_ff
     if (!rstn) cache_occ <= '0;
@@ -750,12 +778,34 @@ module dm_control #(
                                       - CACHE_OCC_W'(m_axis_cache_tvalid && m_axis_cache_tready);
   end : cache_occ_ff
 
-  assign cache_need_beats = (cache_bytes + 22'(KEEP_WIDTH - 1)) / 22'(KEEP_WIDTH);
-  assign cache_room       = !(mem_only && cache_header)
-                            || ({10'b0, cache_occ} + cache_need_beats + 22'(CACHE_ROOM_MARGIN) <= 22'(DM_STREAM_FIFO_DEPTH));
+  // Room flags. The check occ + ceil(x / KEEP_WIDTH) + MARGIN <= DEPTH is
+  // the same as x <= (DEPTH - MARGIN - occ) * KEEP_WIDTH (with
+  // DEPTH - MARGIN - occ >= 0), so occ is first turned into a byte count
+  // (cache_avail_bytes_q, free-running) and each candidate cache_bytes value
+  // is compared against it into a registered flag. occ only grows while
+  // S3_STREAM writes the FIFO; the flags lag occ by two cycles and a packet
+  // is in S3_CMD at least three cycles after its predecessor's last write,
+  // so a flag seen in S3_CMD is never optimistic (a pop only makes it late).
+  localparam int unsigned L_KEEP_SHIFT = $clog2(KEEP_WIDTH);
+  logic        cache_avail_ok_q;
+  logic [31:0] cache_avail_bytes_q;
+
+  always_ff @(posedge clk) begin : cache_room_ff
+    cache_avail_ok_q    <= (32'(cache_occ) + 32'(CACHE_ROOM_MARGIN) <= 32'(DM_STREAM_FIFO_DEPTH));
+    cache_avail_bytes_q <= (32'(DM_STREAM_FIFO_DEPTH) - 32'(CACHE_ROOM_MARGIN) - 32'(cache_occ)) << L_KEEP_SHIFT;
+    cache_room_pkt_q    <= cache_avail_ok_q && (32'(packet_size)   <= cache_avail_bytes_q);
+    cache_room_ext_q    <= cache_avail_ok_q && (32'(hdr_ext_bytes) <= cache_avail_bytes_q);
+  end : cache_room_ff
+
+  // mem_only && cache_header excludes cache_full_packet, so cache_bytes is
+  // packet_size when the header covers the packet, hdr_ext_bytes otherwise
+  assign cache_room = !(mem_only && cache_header)
+                      || (hdr_covers_pkt_q ? cache_room_pkt_q : cache_room_ext_q);
 
 `ifndef SYNTHESIS
   // a mode-01 packet whose cache part can never fit would wait forever
+  logic [21:0] cache_need_beats;
+  assign cache_need_beats = (cache_bytes + 22'(KEEP_WIDTH - 1)) / 22'(KEEP_WIDTH);
   always @(posedge clk) begin
     if (rstn && s3_state == S3_CMD && mem_only && cache_header
         && cache_need_beats + 22'(CACHE_ROOM_MARGIN) > 22'(DM_STREAM_FIFO_DEPTH))

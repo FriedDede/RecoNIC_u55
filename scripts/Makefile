@@ -118,15 +118,12 @@ synth:
 project:
 	$(MAKE) build_nic SYNTH=0 IMPL=0
 
-# Default compute engine bootrom: bootrom_u55 of riscv-cores built for CE_CORE
-# (bootrom_<core>.img), converted to bootrom.sv so that the module is named bootrom.
-# FORCE: the bootrom_u55 Makefile decides what to rebuild
+# Default compute engine bootrom: sw/dpa/bootrom/<core> (ReCoNIC mailbox bootrom, not the
+# riscv-cores bootrom_u55) built for CE_CORE; produces bootrom_<core>.{elf,bin,img,dump} and
+# bootrom.sv (module bootrom). gen_rom.py is taken from the riscv-cores submodule.
+# FORCE: the bootrom Makefile decides what to rebuild
 $(CE_BUILD_DIR)/bootrom_%/bootrom.sv: FORCE
-	@test -f $(RISCV_CORES)/bootrom_u55/Makefile || \
-	  { echo "Error: $(RISCV_CORES) is empty, run: git submodule update --init --recursive hw/riscv-cores"; exit 1; }
-	$(MAKE) -C $(RISCV_CORES)/bootrom_u55 CORE=$* BUILD_DIR=$(@D) all
-	cp $(@D)/bootrom_$*.img $(@D)/bootrom.img
-	cd $(RISCV_CORES)/bootrom_u55 && $(PYTHON) ./gen_rom.py $(@D)/bootrom.img > /dev/null
+	$(MAKE) -C $(ROOT_DIR)/sw/dpa/bootrom/$* BUILD_DIR=$(@D) RISCV_CORES=$(RISCV_CORES)
 
 # riscv-mini Tile (riscv-cores Makefile rule $(BUILD_DIR)/<run>/riscv_mini/Tile.sv)
 $(CE_MINI_RTL):

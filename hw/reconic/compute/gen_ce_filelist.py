@@ -17,6 +17,9 @@
 #      dpa/compute_engine_mini.sv     riscv-mini compute engine (-core mini)
 #      dpa/compute_engine_snitch.sv   snitch compute engine     (-core snitch)
 #      cache_subsystem/               dram cache in front of the compute engine
+#      packet_writer/                 packet writer / reader, descriptor and metadata packages, kvs_dma_axi
+#      dma/                           kvs_dma (RTL DataMover) and its packages
+#      dpa/*.sv                       lane, wrapper, router, arbiter
 #    Only the files reachable from the roots (default: dpa/dpa_wrapper.sv, dpa/dpa_lane.sv)
 #    are listed, in dependency order (definitions before users): the module
 #    resolver is the one of hw/riscv-cores/tcl_scripts/filelists/gen_filelist.py.
@@ -59,11 +62,17 @@ DEFAULT_ROOTS = [os.path.join(compute_dir, 'dpa/dpa_wrapper.sv'),
 
 
 def reconic_sources():
-  srcs = [os.path.join(compute_dir, 'dpa/dpa_pkg.sv')]
-  cache_dir = os.path.join(compute_dir, 'cache_subsystem')
-  for f in sorted(os.listdir(cache_dir)):
-    p = os.path.join(cache_dir, f)
-    if f.endswith(gf.SRC_EXT) and not gf.excluded('/' + f):
+  dpa_pkg = os.path.join(compute_dir, 'dpa/dpa_pkg.sv')
+  srcs = [dpa_pkg]
+  # flat directories only (dma/tb, dpa/doc are not entered); testbenches tb_*.sv skipped
+  for sub in ('cache_subsystem', 'packet_writer', 'dma', 'dpa'):
+    d = os.path.join(compute_dir, sub)
+    for f in sorted(os.listdir(d)):
+      p = os.path.join(d, f)
+      if not (os.path.isfile(p) and f.endswith(gf.SRC_EXT)) or gf.excluded('/' + f) or f.startswith('tb_'):
+        continue
+      if sub == 'dpa' and (p == dpa_pkg or f.startswith('compute_engine_')):  # CE top is added via CE_TOP
+        continue
       srcs.append(p)
   return srcs
 
