@@ -70,6 +70,9 @@ localparam int unsigned DESC_RX_RING_ENTRIES = 256;    // 2 KB, = desc_pkg::NUM_
 localparam int unsigned DESC_TX_RING_BASE   = 'hC00;
 localparam int unsigned DESC_TX_RING_ENTRIES = 128;    // 1 KB, = desc_pkg::NUM_TX_DESC
 
+// CE -> cache data width upsizer (dpa_lane dw_cache, axi_dw_converter AXI_MAX_READS): one concurrent load per core, 4 minimum
+localparam int unsigned CE_DW_MAX_READS     = (CORE_NUMBER > 4) ? CORE_NUMBER : 4;
+
 // Packet reader MM2S commands in flight (= packet_reader.MAX_INFLIGHT = dma_packet_writer.PR_MAX_INFLIGHT)
 localparam int unsigned PR_MAX_INFLIGHT     = 32;
 

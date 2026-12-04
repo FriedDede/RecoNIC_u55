@@ -369,7 +369,7 @@ for (genvar i = 0; i < dpa_pkg::DRAM_CH_NUMBER; i++) begin : dw_cache
       .AXI_MST_PORT_DATA_WIDTH (cache_ss_pkg::DataWidth),
       .AXI_USER_WIDTH          (dpa_pkg::ce_UserWidth),
 
-      .AXI_MAX_READS(4)
+      .AXI_MAX_READS(dpa_pkg::CE_DW_MAX_READS)
     ) i_ce_dw_upsize (
       .clk_i  (cache_aclk),
       .rst_ni (cache_pu_rstn[i]),
@@ -378,17 +378,22 @@ for (genvar i = 0; i < dpa_pkg::DRAM_CH_NUMBER; i++) begin : dw_cache
       .mst    (axim_dw2cut)
     );
 
-    // register slice: breaks the upsizer R/B logic -> dev_mem crossbar ready path
-    axi_cut_intf #(
-      .ADDR_WIDTH (cache_ss_pkg::AddrWidth),
-      .DATA_WIDTH (cache_ss_pkg::DataWidth),
-      .ID_WIDTH   (cache_ss_pkg::IdWidth),
-      .USER_WIDTH (cache_ss_pkg::UserWidth)
+    // 2-entry FIFO (1 cycle latency, full throughput) after the upsizer: breaks the upsizer R/B logic -> cache path. The upsizer's R ready
+    // (last narrow beat of the wide beat: 5-CARRY8 address arithmetic, mst_r_ready -> i_slv_r_arb) drives only the FIFO read pointer/count,
+    // not the enables of the 512 bit data registers of a spill register (the FIFO memory is written on push only).
+    axi_fifo_intf #(
+      .ADDR_WIDTH   (cache_ss_pkg::AddrWidth),
+      .DATA_WIDTH   (cache_ss_pkg::DataWidth),
+      .ID_WIDTH     (cache_ss_pkg::IdWidth),
+      .USER_WIDTH   (cache_ss_pkg::UserWidth),
+      .DEPTH        (2),
+      .FALL_THROUGH (0)
     ) i_ce_dw_cut (
       .clk_i  (cache_aclk),
       .rst_ni (cache_pu_rstn[i]),
-      .in     (axim_dw2cut),
-      .out    (axim_ce_to_cache[i])
+      .test_i (1'b0),
+      .slv    (axim_dw2cut),
+      .mst    (axim_ce_to_cache[i])
     );
 
 end : dw_cache
