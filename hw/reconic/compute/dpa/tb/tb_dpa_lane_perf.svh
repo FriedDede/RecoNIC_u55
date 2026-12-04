@@ -20,7 +20,7 @@
 //   flush stall : core cycles with io_cpu_flush_isStall = 1 (D$ flusher busy)
 //   D$ refill   : dbus AR with len 3 (32 B line) from the CE in 0x8000_0000.. ; latency = AR valid first high -> R last at the core
 //   refill class: stack 0x8007_0000-0x8007_FFFF | payload image/globals 0x8001_0000-0x8001_FFFF | packet buffer >= 0x8010_0000
-//   hit / miss  : cache_filter read FSM in CHECK_TAG for the D$ id (read_is_hit); EC=0: no lane cache ('nc')
+//   hit / miss  : cache_filter S2 lookup of the D$ id (s2_hit); EC=0: no lane cache ('nc')
 
   `define PF_CORE dut.compute_engine_instance.vex_cluster_gen[0].core_gen[0].i_vex
   `define PF_VEX  `PF_CORE.i_vex
@@ -144,13 +144,12 @@
     if (ts_ok[9] && !ts_ok[10] && `PF_CLU.axi_dram[0].r_valid && `PF_CLU.axi_dram[0].r_ready && `PF_CLU.axi_dram[0].r_last && `PF_CLU.axi_dram[0].r_id[2]) begin ts[10] = $realtime; ts_ok[10] = 1; end
   end
 
-  // lane cache hit / miss decision for the D$ id (cache_filter read FSM, state CHECK_TAG). Depends on cache_filter internals (r_state, r_latched_id, read_is_hit).
+  // lane cache hit / miss decision for the D$ id (cache_filter S2 lookup: s2_v_q, s2_q.{is_wr,id}, s2_hit). Depends on cache_filter probes (cache_subsystem/doc/uarch_cache_v2.md s10).
   if (EC) begin : gen_pf_filter
     always @(posedge axis_clk) if (perf_en && rf_act && ts_ok[5] && !ts_ok[6]) begin
-      if (dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.r_state.name() == "CHECK_TAG" &&
-          dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.r_latched_id == 4'b0100) begin
+      if (`LCF.s2_v_q && !`LCF.s2_q.is_wr && `LCF.s2_q.id == 4'b0100) begin
         ts[6] = $realtime; ts_ok[6] = 1;
-        rf_miss = !dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.read_is_hit;
+        rf_miss = !`LCF.s2_hit;
       end
     end
   end
@@ -175,18 +174,32 @@
   real pf_t_valid = 0, pf_t_post_last = 0, pf_t_win0 = 0, pf_t_win1 = 0, pf_handle_sum = 0, pf_loop_min = 1e12, pf_loop_max = 0;
   int  pf_skip = 24, pf_npk = 0;
   bit  pf_win_done = 0;
+  bit  pf_seq_fix = 0;                       // set by t_perf for the coherence payload with data checking
+  int  pf_slot_posts [128];                  // CE TX posts per ring slot
+  initial for (int i = 0; i < 128; i++) pf_slot_posts[i] = 0;
   always @(posedge axis_clk) if (perf_en && axis_rstn) begin
     if (dut.axi_cdc2mux_desc[0].ar_valid && dut.axi_cdc2mux_desc[0].ar_ready) pf_ce_ar_a = dut.axi_cdc2mux_desc[0].ar_addr;
     if (dut.axi_cdc2mux_desc[0].aw_valid && dut.axi_cdc2mux_desc[0].aw_ready) pf_ce_aw_a = dut.axi_cdc2mux_desc[0].aw_addr;
     // RX ring entry read by the CE with tag VALID (first read of the entry only: the payload reads ->len afterwards)
     if (dut.axi_cdc2mux_desc[0].r_valid && dut.axi_cdc2mux_desc[0].r_ready && dut.axi_cdc2mux_desc[0].r_last &&
-        pf_ce_ar_a >= 32'h1000_0800 && pf_ce_ar_a < 32'h1000_0C00 && dut.axi_cdc2mux_desc[0].r_data[15:0] == 16'(desc_pkg::VALID) && pf_valid_armed) begin
+        pf_ce_ar_a >= 32'h1000_0400 && pf_ce_ar_a < 32'h1000_0C00 && dut.axi_cdc2mux_desc[0].r_data[15:0] == 16'(desc_pkg::VALID) && pf_valid_armed) begin
       pf_t_valid = $realtime; pf_n_valid++; pf_valid_armed = 0;
     end
     // TX post: the tag store (2 bytes, value VALID) into the TX ring
     if (dut.axi_cdc2mux_desc[0].w_valid && dut.axi_cdc2mux_desc[0].w_ready && pf_ce_aw_a >= 32'h1000_0C00 && pf_ce_aw_a < 32'h1000_1000 &&
         dut.axi_cdc2mux_desc[0].w_strb[1:0] == 2'b11 && dut.axi_cdc2mux_desc[0].w_strb[7:2] == 0 && dut.axi_cdc2mux_desc[0].w_data[15:0] == 16'(desc_pkg::VALID)) begin
       pf_n_post++; pf_valid_armed = 1;
+      // expected seq (bytes 8/9 of the packet): the payload numbers the packets in the order it handles them, and it starts scanning the ring at
+      // whatever slot is VALID first (not always slot 0), so TX packet k carries seq = (CE post count before its post), not k. Packet k sits in slot k%128 (lap k/128);
+      // patch its expectation at its post (the TX monitor sees it much later). All other bytes stay exactly as coh_xform predicts.
+      if (pf_seq_fix) begin
+        automatic int slot = int'((pf_ce_aw_a - 32'h1000_0C00) >> 3);
+        automatic int k = slot + 128 * pf_slot_posts[slot];
+        automatic int qi = k - int'(txm.n_pkts);
+        pf_slot_posts[slot]++;
+        if (qi < 0 || qi >= txm.exp_q.size() || txm.exp_q[qi].id != k) tb_err($sformatf("perf: TX post slot %0d lap %0d: packet %0d not in the expected queue (qi %0d, size %0d)", slot, k / 128, k, qi, txm.exp_q.size()));
+        else begin txm.exp_q[qi].data[8] = 8'(pf_n_post - 1); txm.exp_q[qi].data[9] = 8'((pf_n_post - 1) >> 8); end
+      end
       if (pf_n_post == pf_skip) begin pf_clear(); perf_run = 1; pf_t_win0 = $realtime; pf_handle_sum = 0; pf_loop_min = 1e12; pf_loop_max = 0; end
       else if (perf_run) begin
         pf_handle_sum += $realtime - pf_t_valid;
@@ -258,7 +271,7 @@
   endtask
 
   task automatic t_perf();
-    int npk = 300, sz = 512, mm = 3, hbm_lat = 40, nbuf = 128, hd = 42, win = 0;
+    int npk = 300, sz = 512, mm = 3, hbm_lat = 40, nbuf = 256, hd = 42, win = 0;
     bit nocheck = $test$plusargs("nocheck");
     bit loopfw = $test$plusargs("loop");      // loopback payload (descriptors_test): the CE never touches the data, TX = RX
     int txbp = 0;                              // +txbp=<pct>: TX ready probability in percent (0 = always ready)
@@ -274,6 +287,7 @@
     if (!$test$plusargs("hbm_default")) begin hbm.rd_lat_min = hbm_lat; hbm.rd_lat_max = 0; hbm.wr_lat_max = 0; hbm.arw_rdy_pct = 100; end
     coh_boot(path, 32'h8010_0000, 32'd2048, nbuf, 2048, 0);
     if (nocheck) txm.check_en = 0;
+    pf_seq_fix = !nocheck && !loopfw;
     if (txbp > 0) begin txm.bp_mode = 1; txm.bp_pct = txbp; end
     t0 = cyc_axis;
     for (int i = 0; i < npk; i++) begin

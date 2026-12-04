@@ -435,6 +435,7 @@ assign lane_rst_done = cache_pu_rstn[0];
 dma_packet_writer #(
   .CACHE_LINE_BYTES ( cache_ss_pkg::CACHE_BLOCK_SIZE ),
   .RING_BASE        ( dpa_pkg::DESC_RX_RING_BASE     ),
+  .NUM_DESC         ( dpa_pkg::DESC_RX_RING_ENTRIES  ),
   .PR_MAX_INFLIGHT  ( dpa_pkg::PR_MAX_INFLIGHT       )
 ) pw_inst (
   .aclk                   ( axis_aclk                ),
@@ -485,6 +486,7 @@ logic [15:0]                pr_tx_tuser_size;
 packet_reader #(
   .MAX_INFLIGHT     ( dpa_pkg::PR_MAX_INFLIGHT       ),
   .RING_BASE        ( dpa_pkg::DESC_TX_RING_BASE     ),
+  .NUM_DESC         ( dpa_pkg::DESC_TX_RING_ENTRIES  ),
   .CACHE_LINE_BYTES ( cache_ss_pkg::CACHE_BLOCK_SIZE )
 ) pr_inst (
   .clk                    ( axis_aclk                ),

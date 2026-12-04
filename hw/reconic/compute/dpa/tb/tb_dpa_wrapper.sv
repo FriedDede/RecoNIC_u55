@@ -129,10 +129,10 @@ module tb_dpa_wrapper;
     for (int l = 0; l < NL; l++) begin host.wr(l*4096 + 32'h000, 32'h8001_0000); host.wr(l*4096 + 32'h004, 32'hB007_0001); end
     for (int l = 0; l < NL; l++) begin
       int t = 0;
-      do begin wait_cycles(2000); host.rd(l*4096 + 32'h800 + 127*8, d); t++; end while (d[15:0] != 1 && t < 200);
+      do begin wait_cycles(2000); host.rd(l*4096 + 32'h400 + 255*8, d); t++; end while (d[15:0] != 1 && t < 200);
       if (d[15:0] != 1) tb_err($sformatf("lane %0d: payload did not arm its RX ring", l));
-      for (int i = 0; i < 128; i += 9) begin
-        logic [31:0] a0, a1; host.rd(l*4096 + 32'h800 + 8*i, a0); host.rd(l*4096 + 32'h800 + 8*i + 4, a1);
+      for (int i = 0; i < 256; i += 9) begin
+        logic [31:0] a0, a1; host.rd(l*4096 + 32'h400 + 8*i, a0); host.rd(l*4096 + 32'h400 + 8*i + 4, a1);
         if (a0[15:0] != 1 || a0[31:16] != 2048 || a1 !== 32'h8010_0000 + i*2048) tb_err($sformatf("lane %0d RX[%0d]: %h %h", l, i, a0, a1));
       end
     end

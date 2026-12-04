@@ -266,13 +266,15 @@ compute_engine_snitch compute_engine_instance (
 
 // One 4 KB descriptor memory shared by the host (register control) and every
 // CE. desc_mux prepends its slave-port index to the ID, so its master port is
-// dpa_pkg::desc_bram_id_width wide. desc_mem is built with that same ID
+// DESC_BRAM_ID_WIDTH (below) wide. desc_mem is built with that same ID
 // width: dropping the port-select bits misroutes B/R responses between the
 // masters.
 
 localparam int unsigned DESC_MEM_ADDR_WIDTH = 12;                       // 4 KB
 localparam int unsigned DESC_MUX_SLV_PORTS  = dpa_pkg::DRAM_CH_NUMBER + 1; // CEs + host
 localparam int unsigned DESC_MUX_HOST_PORT  = dpa_pkg::DRAM_CH_NUMBER;
+// this wrapper's desc_mux has CEs + host only (dpa_pkg::desc_bram_id_width is the dpa_lane's 4-port mux: CE, host, PW, PR)
+localparam int unsigned DESC_BRAM_ID_WIDTH  = dpa_pkg::ce_IdWidthToUncore + $clog2(DESC_MUX_SLV_PORTS);
 
 // desc_mux slave ports: [DRAM_CH_NUMBER-1:0] CEs, [DESC_MUX_HOST_PORT] host
 AXI_BUS #(
@@ -325,13 +327,13 @@ axi_cdc_intf #(
 AXI_BUS #(
     .AXI_ADDR_WIDTH ( dpa_pkg::ce_AddrWidth       ),
     .AXI_DATA_WIDTH ( dpa_pkg::ce_DataWidth       ),
-    .AXI_ID_WIDTH   ( dpa_pkg::desc_bram_id_width ),
+    .AXI_ID_WIDTH   ( DESC_BRAM_ID_WIDTH ),
     .AXI_USER_WIDTH ( dpa_pkg::ce_UserWidth       )
 ) axi_cdc2desc_mem();
 
 axi_mux_intf #(
     .SLV_AXI_ID_WIDTH (dpa_pkg::ce_IdWidthToUncore),
-    .MST_AXI_ID_WIDTH (dpa_pkg::desc_bram_id_width),
+    .MST_AXI_ID_WIDTH (DESC_BRAM_ID_WIDTH),
     .AXI_ADDR_WIDTH   (dpa_pkg::ce_AddrWidth       ),
     .AXI_DATA_WIDTH   (dpa_pkg::ce_DataWidth       ),
     .AXI_USER_WIDTH   (dpa_pkg::ce_UserWidth       ),
@@ -354,7 +356,7 @@ rtl_bram #(
     .ADDR_WIDTH       ( dpa_pkg::ce_AddrWidth       ),
     .CACHE_ADDR_WIDTH ( DESC_MEM_ADDR_WIDTH         ),
     .DATA_WIDTH       ( dpa_pkg::ce_DataWidth       ),
-    .ID_WIDTH         ( dpa_pkg::desc_bram_id_width )
+    .ID_WIDTH         ( DESC_BRAM_ID_WIDTH )
 ) desc_mem (
     .aclk    ( desc_mem_clk     ),
     .aresetn ( desc_mem_reset_n ),

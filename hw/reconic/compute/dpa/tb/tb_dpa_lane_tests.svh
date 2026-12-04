@@ -15,7 +15,7 @@
     while (tt == 2) begin wait_cycles(20); host_tag(TX_BASE, tx_ptr, tt); end
     if (expect_pkt) txm.expect_pkt(p);
     host_arm(TX_BASE, tx_ptr, addr, len, 2);
-    tx_ptr = (tx_ptr + 1) % NENT;
+    tx_ptr = (tx_ptr + 1) % NTX;
   endtask
 
   task automatic tx_wait_empty(int unsigned timeout_cycles, string what);
@@ -39,14 +39,14 @@
     while (poller_run) begin
       logic [31:0] a, d; int sel = $urandom_range(3);
       case (sel)
-        0: a = RX_BASE + 8*$urandom_range(127) + 4*$urandom_range(1);
-        1: a = TX_BASE + 8*$urandom_range(127) + 4*$urandom_range(1);
+        0: a = RX_BASE + 8*$urandom_range(NRX-1) + 4*$urandom_range(1);
+        1: a = TX_BASE + 8*$urandom_range(NTX-1) + 4*$urandom_range(1);
         2: a = 4*$urandom_range(31);
         default: a = 32'h80 + 4*$urandom_range(100);
       endcase
       host.rd(a, d);
-      if (a < 32'h800 && d !== 32'h0) tb_err($sformatf("poller: mailbox/job word %h reads %h (expected 0, CE idles)", a, d));
-      if (a >= 32'h800 && a[2] == 0 && d[15:0] > 3) tb_err($sformatf("poller: desc word0 %h = %h has an illegal tag", a, d));
+      if (a < RX_BASE && d !== 32'h0) tb_err($sformatf("poller: mailbox/job word %h reads %h (expected 0, CE idles)", a, d));
+      if (a >= RX_BASE && a[2] == 0 && d[15:0] > 3) tb_err($sformatf("poller: desc word0 %h = %h has an illegal tag", a, d));
       repeat ($urandom_range(6)) @(posedge axis_clk);
     end
     poller_stopped = 1;
@@ -116,6 +116,7 @@
   // ================================================================ T4L.1 / T4P.7 / T4P.19(lane): reset
   task automatic t_reset();
     int cnt = 0; int md_first = -1; bit saw_md_early = 0;
+    process txr_p;   // `disable <fork label>` inside an automatic task does not kill the forked thread on Xcelium: kill by handle
     // power-up: both resets low for a while. md_ready / rx_tready must be low, lane_rst_done low
     repeat (12) @(posedge axis_clk);
     if (md_ready !== 1'b0) tb_err($sformatf("T4L.1: metadata_in_ready = %b during reset", md_ready));
@@ -133,7 +134,7 @@
     wait_cycles(300);
     // host reads mailbox / job / ring words: all zero (D23 power-up state)
     for (int i = 0; i < 16; i++) begin
-      logic [31:0] d; int a = (i < 8) ? 4*i : (i < 12 ? 32'h800 + 8*(i-8) : 32'hC00 + 8*(i-12));
+      logic [31:0] d; int a = (i < 8) ? 4*i : (i < 12 ? RX_BASE + 8*(i-8) : 32'hC00 + 8*(i-12));
       host.rd(a, d);
       if (d !== 32'h0) tb_err($sformatf("T4L.1: desc word %h = %h after power-up, expected 0", a, d));
     end
@@ -141,15 +142,16 @@
     reset_lane_state();
     arm_all_rx();
     start_agent(0);      // RX only: a TX entry posted before the reset would be replayed after it (D23)
-    fork : txr
+    fork
       begin
+        txr_p = process::self();
         for (int i = 0; i < 40; i++) begin pkt_t p = mk_pkt(300 + 40*i, i % 3 == 2 ? 3 : i % 3, i); sent_q.push_back(p); send_pkt(p, 20); end
       end
     join_none
     wait_cycles(1500 + $urandom_range(600));
     // pull the reset while traffic is in flight
     stop_agent();
-    disable txr;
+    if (txr_p != null) txr_p.kill();
     axis_rstn <= 0; axil_rstn <= 0; drv_valid <= 0; drv_first <= 0; drv_last <= 0;
     repeat (10) @(posedge axis_clk);
     resync_desc_cnt("T4L.1");   // in reset: nothing is counted, the responses in flight are gone
@@ -170,7 +172,7 @@
       @(posedge axis_clk); axis_rstn <= 1;
       @(posedge axil_clk); axil_rstn <= 1;
       // desc_mem keeps the armed (and partly VALID) ring: no re-arm possible before the first packet, so re-arm via backdoor
-      for (int i = 0; i < NENT; i++) begin
+      for (int i = 0; i < NRX; i++) begin
         logic [63:0] w = {ring_addr[i], 16'(ring_cap), 16'h0001};
         dut.desc_mem.mem[(RX_BASE >> 3) + i] = w;
       end
@@ -250,7 +252,7 @@
   task automatic t_modes();
     int k = 0; int bsz[$] = '{65, 127, 128, 129, 191, 192, 193, 255, 256, 257, 513};
     bringup(0);
-    for (int i = 0; i < NENT; i++) begin ring_addr[i] = 32'h8020_0000 + (i % 8) * 8192 + ((i % 3) * L); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = 32'h8020_0000 + (i % 8) * 8192 + ((i % 3) * L); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
     start_agent(1);
     // T4P.8
     one_pkt_checked(mk_pkt(300, 0, k++), ring_addr[rx_ptr], "T4P.8 mode00 300B");
@@ -288,7 +290,7 @@
       force dut.pw_invalid_done  = 1'b1;
       $display("NEG CONTROL: cache invalidation suppressed by force (this run must FAIL)");
     end
-    for (int i = 0; i < NENT; i++) begin ring_addr[i] = X; host_arm(RX_BASE, i, X, ring_cap, 1); end
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = X; host_arm(RX_BASE, i, X, ring_cap, 1); end
     start_agent(0);
     // T4P.13 : A (mode 01, 600B) -> read through cache -> B -> read through cache must be B
     for (int round = 0; round < 3; round++) begin
@@ -309,7 +311,7 @@
       fork : press
         begin
           for (int k = 1; k <= 12; k++) begin
-            logic [31:0] cf = X + k * 32768;
+            logic [31:0] cf = alias_addr(X, k);       // same sets as X, other tag (32 KB stride without the hash)
             tx_post_exp(cf, bd_bytes(cf, 1472), 1472);
           end
         end
@@ -329,7 +331,7 @@
     longint unsigned oom0, ar0, aw0;
     bringup(0);
     // buffer address per entry (good value kept for re-arm by the agent)
-    for (int i = 0; i < NENT; i++) ring_addr[i] = G + i * 4096;
+    for (int i = 0; i < NRX; i++) ring_addr[i] = G + i * 4096;
     // e0: misaligned, e1: bit31 = 0, e2: capacity not a multiple of L, e3: good, e4: len 0, e5: good, e6: addr+L/2 misaligned, e7: good
     host_arm(RX_BASE, 0, ring_addr[0] + 4, ring_cap, 1);
     host_arm(RX_BASE, 1, ring_addr[1] & 32'h7FFF_FFFF, ring_cap, 1);
@@ -339,7 +341,7 @@
     host_arm(RX_BASE, 5, ring_addr[5], ring_cap, 1);
     host_arm(RX_BASE, 6, ring_addr[6] + L/2, ring_cap, 1);
     host_arm(RX_BASE, 7, ring_addr[7], ring_cap, 1);
-    for (int i = 8; i < NENT; i++) host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1);
+    for (int i = 8; i < NRX; i++) host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1);
     ring_bad[0] = 1; ring_bad[1] = 1; ring_bad[2] = 1; ring_bad[4] = 1; ring_bad[6] = 1;
     oom0 = dut.dbg_oom_cnt;
     start_agent(1);
@@ -357,7 +359,7 @@
 
     // ---- T4P.4: OOM. Entry with capacity L, packet L+60 B and a 40 B packet (payload 0): entry stays FREE
     bringup(0);
-    for (int i = 0; i < NENT; i++) ring_addr[i] = G + i * 4096;
+    for (int i = 0; i < NRX; i++) ring_addr[i] = G + i * 4096;
     host_arm(RX_BASE, 0, ring_addr[0], L, 1);      // capacity = one line
     oom0 = dut.dbg_oom_cnt; aw0 = hbm.n_aw;
     begin pkt_t p = mk_pkt(L + 60, 0, k++); send_pkt(p); end
@@ -382,7 +384,7 @@
 
     // ---- T4P.3 all-bad ring then re-arm; T4P.5 back-off polling
     bringup(0);
-    for (int i = 0; i < NENT; i++) begin
+    for (int i = 0; i < NRX; i++) begin
       ring_addr[i] = G + i * 4096;
       case (i % 4)
         0: host_arm(RX_BASE, i, ring_addr[i] + 4, ring_cap, 1);
@@ -395,10 +397,10 @@
     begin pkt_t p = mk_pkt(500, 0, k++); send_pkt(p); end
     begin
       int t = 0; int tg;
-      do begin wait_cycles(400); host_tag(RX_BASE, 127, tg); t++; end while (tg != 0 && t < 400);
+      do begin wait_cycles(400); host_tag(RX_BASE, NRX-1, tg); t++; end while (tg != 0 && t < 400);
       if (tg != 0) tb_err("T4P.3: ring of only bad entries was not fully invalidated");
     end
-    for (int i = 0; i < NENT; i += 17) begin host_rd_desc(RX_BASE, i, tag, len, addr); if (tag != 0) tb_err($sformatf("T4P.3: bad entry %0d tag=%0d", i, tag)); end
+    for (int i = 0; i < NRX; i += 17) begin host_rd_desc(RX_BASE, i, tag, len, addr); if (tag != 0) tb_err($sformatf("T4P.3: bad entry %0d tag=%0d", i, tag)); end
     if (dut.dbg_oom_cnt != oom0) tb_err("T4P.3: all-bad ring counted OUT_OF_MEM");
     // back-off polling: AR rate over 640 cycles
     wait_cycles(200); ar0 = pw_ar_cnt; wait_cycles(640);
@@ -516,14 +518,14 @@
       for (int n = 1; n <= 24; n++) tx_post_exp(R + (n*7 % 16) * 4096, bd_bytes(R + (n*7 % 16) * 4096, n * L), n * L);
     tx_wait_empty(2000000, "cacheline phase 1");
     // (2) conflicting buffers at 32 KB stride, mode 11 (dirty, evicted by each other), read back through the cache
-    for (int i = 0; i < NENT; i++) begin ring_addr[i] = 32'h8100_0000 + (i % 16) * 32768 + (i / 16) * 4096; host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = alias_addr(32'h8100_0000 + (i / 16) * 4096, i % 16); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
     start_agent(1);
     for (int i = 0; i < 40; i++) begin pkt_t p = mk_pkt(L * (1 + i % 5) + (i % 3) * 7 + 43, 3, k++); sent_q.push_back(p); send_pkt(p); end
     wait_agent(40, 4000000, "cacheline phase 2");
     wait_tx_drained(2000000, "cacheline phase 2 drain");
     stop_agent();
     // (3) invalidation of 1..24 lines: load the lines (TX read), overwrite with a mode-00 packet, read back (must be new)
-    for (int i = 0; i < NENT; i++) begin ring_addr[i] = 32'h8180_0000; host_arm(RX_BASE, i, 32'h8180_0000, ring_cap, 1); end
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = 32'h8180_0000; host_arm(RX_BASE, i, 32'h8180_0000, ring_cap, 1); end
     agent_done = 0;
     start_agent(0);
     for (int n = 1; n <= 24 && n * L <= ring_cap; n++) begin   // packet must fit the RX buffer (ring_cap)
@@ -615,9 +617,9 @@
     // payload alive: arms the whole RX ring (T5b first part)
     begin
       int t = 0; int tg2; int len; logic [31:0] ad;
-      do begin wait_cycles(2000); host_tag(RX_BASE, 127, tg2); t++; end while (tg2 != 1 && t < 200);
-      if (tg2 != 1) tb_err("T5(b): payload did not arm RX[127] (not running from HBM)");
-      for (int i = 0; i < NENT; i += 1) begin
+      do begin wait_cycles(2000); host_tag(RX_BASE, NRX-1, tg2); t++; end while (tg2 != 1 && t < 200);
+      if (tg2 != 1) tb_err("T5(b): payload did not arm the last RX entry (not running from HBM)");
+      for (int i = 0; i < NRX; i += 1) begin
         host_rd_desc(RX_BASE, i, tg2, len, ad);
         if (tg2 != 1 || len != 2048 || ad !== 32'h8010_0000 + i * 2048) tb_err($sformatf("T5(b): RX[%0d] tag=%0d len=%0d addr=%h", i, tg2, len, ad));
       end
@@ -638,10 +640,10 @@
     host.wr(32'h000, 32'h8001_0000); host.wr(32'h004, MBOX_GO);
     begin
       int t = 0; int tg2;
-      do begin wait_cycles(2000); host_tag(RX_BASE, 127, tg2); t++; end while (tg2 != 1 && t < 400);
+      do begin wait_cycles(2000); host_tag(RX_BASE, NRX-1, tg2); t++; end while (tg2 != 1 && t < 400);
       if (tg2 != 1) begin tb_err("T5b: RX ring not armed by the payload within the timeout"); return; end
     end
-    for (int i = 0; i < NENT; i++) begin
+    for (int i = 0; i < NRX; i++) begin
       int tg2, len; logic [31:0] ad; host_rd_desc(RX_BASE, i, tg2, len, ad);
       if (tg2 != 1 || len != 2048 || ad !== 32'h8010_0000 + i * 2048) tb_err($sformatf("T5b: RX[%0d] tag=%0d len=%0d addr=%h", i, tg2, len, ad));
     end
@@ -662,9 +664,12 @@
     $display("T5b: %0d packets looped back in %0d axis cycles", npk, cyc_axis - t0);
     // every RX entry FREE with len 2048 again (re-arm), TX entries FREE/INVALID
     wait_cycles(30000);
-    for (int i = 0; i < NENT; i++) begin
+    for (int i = 0; i < NRX; i++) begin
       int tg2, len; logic [31:0] ad; host_rd_desc(RX_BASE, i, tg2, len, ad);
       if (tg2 != 1 || len != 2048 || ad !== 32'h8010_0000 + i * 2048) tb_err($sformatf("T5b end: RX[%0d] tag=%0d len=%0d addr=%h", i, tg2, len, ad));
+    end
+    for (int i = 0; i < NTX; i++) begin
+      int tg2;
       host_tag(TX_BASE, i, tg2);
       if (tg2 == 2 || tg2 == 3) tb_err($sformatf("T5b end: TX[%0d] tag=%0d still owned by the PR", i, tg2));
     end
@@ -682,15 +687,15 @@
     for (int i = 0; i < n; i++) begin
       int mm = modes_[i % 3]; int sz = 43 + L * (i % 7) + (i % 5) * 13;
       pkt_t p = mk_pkt(sz, mm, i);
-      logic [31:0] es, ee;
-      if (exp_inval(p, ring_addr[(rx_ptr + (sent_q.size() + pend.size())) % NENT], es, ee)) expected_inv += 2;
+      logic [31:0] ps, pe, qs, qe;
+      expected_inv += exp_inval(p, ring_addr[(rx_ptr + (sent_q.size() + pend.size())) % NRX], ps, pe, qs, qe);
       sent_q.push_back(p);
       send_pkt(p);                               // no gaps: back-to-back, the metadata/pkt FIFOs run ahead of dm_control
     end
     wait_agent(n, 20000000, "collide");
     wait_tx_drained(4000000, "collide");
     stop_agent();
-    if (inv_total - i0 != expected_inv) tb_err($sformatf("M1(b): %0d invalidation handshakes, expected %0d (2 per invalidating packet)", inv_total - i0, expected_inv));
+    if (inv_total - i0 != expected_inv) tb_err($sformatf("M1(b): %0d invalidation handshakes, expected %0d (pre + post per invalidating packet, pre only when the header covers the packet)", inv_total - i0, expected_inv));
     // same again with TX back-pressure and long stalls
     start_agent(1);
     txm.bp_mode = 3; txm.bp_pct = 40;
@@ -705,8 +710,8 @@
   endtask
 
   // ================================================================ loop_ce_bad: T4L.11 with the real firmware
-  // The loopback payload posts TX[i] for RX[i]. A bad RX entry (written INVALID by dm_control, head advances) is only
-  // re-armed by the firmware, no TX entry is posted for that index, so the PR waits at TX[i] forever: the TX path stalls.
+  // RX (256) and TX (128) entries no longer pair by index: the loopback payload posts the next VALID RX entry to the next TX slot and
+  // re-arms an INVALID RX entry (a bad FREE entry the PW invalidated) directly, so a skipped RX entry must not stall the TX path.
   task automatic t_loop_ce_bad();
     string path; int bad = 20; int tg2; longint unsigned t0;
     if (!$value$plusargs("payload=%s", path)) path = "dpa_loopback.hex";
@@ -714,18 +719,20 @@
     bringup(0);
     preload_payload(path);
     host.wr(32'h000, 32'h8001_0000); host.wr(32'h004, MBOX_GO);
-    begin int t = 0; do begin wait_cycles(2000); host_tag(RX_BASE, 127, tg2); t++; end while (tg2 != 1 && t < 400); end
+    begin int t = 0; do begin wait_cycles(2000); host_tag(RX_BASE, NRX-1, tg2); t++; end while (tg2 != 1 && t < 400); end
     host_arm(RX_BASE, bad, 32'h8010_0000 + bad*2048 + 4, 2048, 1);      // misaligned FREE entry
     txm.bp_mode = 0;
     for (int i = 0; i < 40; i++) begin pkt_t p = mk_pkt(100 + i, 1, i); txm.expect_pkt(p); send_pkt(p); end
     t0 = cyc_axis;
     while (txm.exp_q.size() > 0 && cyc_axis - t0 < 300000) @(posedge axis_clk);
-    $display("T4L.11 (firmware): %0d of 40 packets left on TX, %0d still missing after 1.2 ms", txm.n_pkts, txm.exp_q.size());
+    $display("T4L.11 (firmware): %0d of 40 packets on TX, %0d missing after 1.2 ms", txm.n_pkts, txm.exp_q.size());
     if (txm.exp_q.size() > 0) begin
-      host_tag(RX_BASE, bad, tg2); $display("T4L.11: RX[%0d] tag now %0d (re-armed by firmware), TX[%0d] never posted", bad, tg2, bad);
-      tb_err($sformatf("T4L.11: TX ring stalls behind skipped RX entry %0d (loopback firmware does not post TX[%0d]): %0d packets stuck", bad, bad, txm.exp_q.size()));
+      tb_err($sformatf("T4L.11: TX path stalls behind the skipped RX entry %0d: %0d packets missing", bad, txm.exp_q.size()));
       txm.exp_q.delete();
     end
+    wait_cycles(5000);
+    begin int ln; logic [31:0] ad; host_rd_desc(RX_BASE, bad, tg2, ln, ad);
+      if (tg2 != 1 || ad !== 32'h8010_0000 + bad*2048) tb_err($sformatf("T4L.11: RX[%0d] tag=%0d addr=%h, expected re-armed FREE with the aligned buffer", bad, tg2, ad)); end
   endtask
 
   `include "tb_dpa_lane_tests2.svh"
@@ -737,6 +744,7 @@
       "perf":      t_perf();
       "arbrace":   t_arbrace();
       "cacheroom": t_cacheroom();
+      "fullline":  t_fullline();
       "stalego":   t_stalego();
       "reset":     t_reset();
       "basic":     t_basic();

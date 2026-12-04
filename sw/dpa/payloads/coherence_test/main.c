@@ -11,9 +11,10 @@
  *        for off in {63,127,255,511,1023} with off+1 < len: buf[off] ^= 0x11, buf[off+1] ^= 0x22  (line boundaries)
  *        buf[len/2] ^= 0xFF ; buf[len-1] = ~buf[len-1]                                            (middle, tail)
  *   4. read the touched bytes back (D$ hits), flush the D$, read them again through the cache: mismatch -> job err++
- *   5. optional: read conf_lines lines that alias (same set, other tag) the packet's lines in the 32 KB cache
+ *   5. optional: read conf_lines lines that alias (same set, other tag) the packet's lines in the cache (CACHE_WAYS + 1 aliases per line)
  *      (read-miss evictions of dirty lines while the PW keeps writing),
- *   6. post TX (same buffer, len).  seq counts handled packets from 0.
+ *   6. post TX (same buffer, len) on the next TX slot (RX 256 entries, TX 128: the TX slot is not the RX index, see tx_map;
+ *      the RX entry is re-armed when its TX entry completes).  seq counts handled packets from 0.
  *
  * Job area (host writes before GO, CE view 0x1000_0080): [0] base [1] stride [2] nbuf [3] cap [4] conf_lines
  *   [5] err (CE) [6] handled (CE).  BUF(i) = base + (i % nbuf) * stride. base/stride are multiples of DPA_CACHE_LINE.
@@ -29,13 +30,10 @@
 #define J_ERR      5
 #define J_DONE     6
 
-#define CONF_BASE  0x88000000u        /* 32 KB aligned, never used as a packet buffer */
-#define CACHE_SPAN 0x8000u            /* lane cache size: same set = same address mod 32 KB */
+#define CONF_BASE  0x88000000u        /* aligned to the cache frame (CACHE_SIZE), never used as a packet buffer */
+#define CONF_TAG   (CONF_BASE >> DPA_CACHE_SIZE_LOG2)   /* tag of CONF_BASE; same set, other tag: dpa_cache_alias() (index hash) */
 
-static uint32_t pending[DESC_RING_ENTRIES / 32u];
-#define PEND_GET(i)  ((pending[(i) >> 5] >> ((i) & 31u)) & 1u)
-#define PEND_SET(i)  (pending[(i) >> 5] |=  (1u << ((i) & 31u)))
-#define PEND_CLR(i)  (pending[(i) >> 5] &= ~(1u << ((i) & 31u)))
+static uint16_t tx_map[DESC_TX_RING_ENTRIES];     /* TX slot -> RX slot (RX 256 entries, TX 128: no index pairing) */
 
 /* VexRiscv D$ management instruction (funct3 = 101, rs1 = x0): invalidate the whole D$ */
 /* FLUSH_MODE (build-time, -DFLUSH_MODE=n): 
@@ -74,7 +72,7 @@ static uint32_t base, stride, nbuf, cap, conf_lines, seq;
 
 static uint32_t buf_of(uint32_t i) { return base + (i % nbuf) * stride; }
 
-static void handle(uint32_t i, uint32_t len)
+static void handle(uint32_t i, uint32_t len, uint32_t tx_slot)
 {
     volatile uint8_t  *b8  = (volatile uint8_t *)buf_of(i);
     volatile uint32_t *b32 = (volatile uint32_t *)buf_of(i);
@@ -133,49 +131,49 @@ static void handle(uint32_t i, uint32_t len)
         volatile uint32_t *c;
         uint32_t t, j;
         for (j = 0; j < conf_lines; j++)
-            for (t = 1; t <= 2; t++) {
-                c = (volatile uint32_t *)(CONF_BASE + t * CACHE_SPAN + ((buf_of(i) + j * 64u) & (CACHE_SPAN - 1u)));
+            for (t = 1; t <= DPA_CACHE_WAYS + 1u; t++) {      /* more aliases than ways (2 for the direct-mapped cache) */
+                c = (volatile uint32_t *)dpa_cache_alias(buf_of(i) + j * 64u, CONF_TAG + t);
                 (void)*c;
             }
     }
 
     seq++;
     JOB(J_DONE) = seq;
-    dpa_tx_post(i, buf_of(i), len);
+    dpa_tx_post(tx_slot, buf_of(i), len);
 }
 
 int main(void)
 {
-    uint32_t i;
+    uint32_t i, rx_i = 0, tx_p = 0, tx_c = 0;       /* tx_p - tx_c = TX entries owned by the PR */
 
     base = JOB(J_BASE); stride = JOB(J_STRIDE); nbuf = JOB(J_NBUF); cap = JOB(J_CAP); conf_lines = JOB(J_CONF);
     seq = 0;
-    for (i = 0; i < DESC_RING_ENTRIES; i++)
+    for (i = 0; i < DESC_RX_RING_ENTRIES; i++)
         dpa_rx_arm(i, buf_of(i), cap);
 
     for (;;) {
-        for (i = 0; i < DESC_RING_ENTRIES; i++) {
-            volatile dpa_desc_t *rx = DPA_RX_DESC(i);
-            volatile dpa_desc_t *tx = DPA_TX_DESC(i);
+        /* TX completions in ring order: re-arm the RX entry of the packet */
+        while (tx_c != tx_p) {
+            uint32_t ttag = DPA_TX_DESC(tx_c % DESC_TX_RING_ENTRIES)->tag;
+            if (ttag != DESC_TAG_FREE && ttag != DESC_TAG_INVALID) break;
+            i = tx_map[tx_c % DESC_TX_RING_ENTRIES];
+            dpa_rx_arm(i, buf_of(i), cap);
+            tx_c++;
+        }
+        /* RX entries in ring order while a TX slot is free */
+        while (tx_p - tx_c < DESC_TX_RING_ENTRIES) {
+            volatile dpa_desc_t *rx = DPA_RX_DESC(rx_i);
             uint32_t rtag = rx->tag;
-
-            if (!PEND_GET(i)) {
-                if (rtag == DESC_TAG_VALID) {
-                    uint32_t len = rx->len;
-                    __asm__ volatile ("fence rw,rw" ::: "memory");
-                    handle(i, len);
-                    PEND_SET(i);
-                } else if (rtag == DESC_TAG_INVALID) {
-                    dpa_tx_post(i, buf_of(i), 0);
-                    PEND_SET(i);
-                }
-            } else {
-                uint32_t ttag = tx->tag;
-                if (ttag == DESC_TAG_FREE || ttag == DESC_TAG_INVALID) {
-                    dpa_rx_arm(i, buf_of(i), cap);
-                    PEND_CLR(i);
-                }
-            }
+            if (rtag == DESC_TAG_VALID) {
+                uint32_t len = rx->len;
+                __asm__ volatile ("fence rw,rw" ::: "memory");
+                tx_map[tx_p % DESC_TX_RING_ENTRIES] = (uint16_t)rx_i;
+                handle(rx_i, len, tx_p % DESC_TX_RING_ENTRIES);
+                tx_p++;
+            } else if (rtag == DESC_TAG_INVALID) {
+                dpa_rx_arm(rx_i, buf_of(rx_i), cap);     /* bad entry skipped by the PW: re-arm, nothing to post */
+            } else break;
+            rx_i = (rx_i + 1u) % DESC_RX_RING_ENTRIES;
         }
     }
     return 0;

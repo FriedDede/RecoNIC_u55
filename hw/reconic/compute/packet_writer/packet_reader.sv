@@ -9,10 +9,11 @@ module packet_reader
   import desc_pkg::*;
   import kvs_pkg::*;
 #(
-  parameter int unsigned MAX_INFLIGHT      = 32,     // power of two, 2..NUM_DESCRIPTORS/2
+  parameter int unsigned MAX_INFLIGHT      = 32,     // power of two, 2..NUM_DESC/2
   parameter int unsigned FETCH_BURST       = 8,      // power of two, 1..16
   parameter int unsigned POLL_BACKOFF      = 64,     // cycles between polls after a not-VALID entry
   parameter int unsigned RING_BASE         = 'hC00,  // byte address of TX ring in desc_mem
+  parameter int unsigned NUM_DESC          = desc_pkg::NUM_TX_DESC, // TX ring entries (power of two)
   parameter int unsigned CACHE_LINE_BYTES  = cache_ss_pkg::CACHE_BLOCK_SIZE
 ) (
   input  logic        clk,
@@ -55,7 +56,7 @@ module packet_reader
   // ---------------------------------------------------------------------------
   // Constants
   // ---------------------------------------------------------------------------
-  localparam int unsigned L_HEAD_W     = $clog2(NUM_DESCRIPTORS);   // ring index width (7)
+  localparam int unsigned L_HEAD_W     = $clog2(NUM_DESC);   // ring index width
   localparam int unsigned L_PTR_W      = L_HEAD_W + 1;              // wrap-safe ring pointer
   localparam int unsigned L_SLOT_W     = (MAX_INFLIGHT > 2) ? $clog2(MAX_INFLIGHT) : 1;  // clamped so an unsupported MAX_INFLIGHT reaches the check below
   localparam int unsigned L_ORD_W      = L_SLOT_W + 1;
@@ -83,8 +84,8 @@ module packet_reader
 
 `ifndef SYNTHESIS
   initial begin
-    if (MAX_INFLIGHT < 2 || (MAX_INFLIGHT & (MAX_INFLIGHT - 1)) != 0 || MAX_INFLIGHT > NUM_DESCRIPTORS / 2)
-      $error("packet_reader: MAX_INFLIGHT=%0d must be a power of two in 2..NUM_DESCRIPTORS/2", MAX_INFLIGHT);
+    if (MAX_INFLIGHT < 2 || (MAX_INFLIGHT & (MAX_INFLIGHT - 1)) != 0 || MAX_INFLIGHT > NUM_DESC / 2)
+      $error("packet_reader: MAX_INFLIGHT=%0d must be a power of two in 2..NUM_DESC/2", MAX_INFLIGHT);
     if (FETCH_BURST < 1 || FETCH_BURST > 16 || (FETCH_BURST & (FETCH_BURST - 1)) != 0)
       $error("packet_reader: FETCH_BURST=%0d must be a power of two in 1..16", FETCH_BURST);
     if (CACHE_LINE_BYTES < 64 || (CACHE_LINE_BYTES & (CACHE_LINE_BYTES - 1)) != 0)
@@ -158,7 +159,7 @@ module packet_reader
 
   always_comb begin
     free_slots = L_PTR_W'(MAX_INFLIGHT) - inflight;
-    ring_left  = L_PTR_W'(NUM_DESCRIPTORS) - L_PTR_W'(fch_idx);
+    ring_left  = L_PTR_W'(NUM_DESC) - L_PTR_W'(fch_idx);
     n_beats    = free_slots;
     if (n_beats > L_PTR_W'(FETCH_BURST)) n_beats = L_PTR_W'(FETCH_BURST);
     if (poll_one_q)                      n_beats = L_PTR_W'(1);
@@ -491,7 +492,7 @@ module packet_reader
       if (aw_fire) begin
         if (axim_pr_to_desc.aw_addr != desc_addr(exp_aw_idx_q))
           $error("packet_reader A8: write-back out of ring order (%h)", axim_pr_to_desc.aw_addr);
-        exp_aw_idx_q <= exp_aw_idx_q + 1'b1;   // rolls over at NUM_DESCRIPTORS (power of two)
+        exp_aw_idx_q <= exp_aw_idx_q + 1'b1;   // rolls over at NUM_DESC (power of two)
       end
     end
   end

@@ -49,13 +49,17 @@ localparam AxiUserWidth         = dpa_pkg::ce_UserWidth      ;
 // VexRiscv: two AXI masters per core (I$, D$), 1-bit ids (always 0)
 localparam VexAxiPorts          = 2;
 localparam AxiIdWidthVex        = 1;
-// crossbar slave ports: the crossbar prepends $clog2(VexAxiPorts * CORE_NUMBER) bits, the uncore
-// id width is fixed by dpa_pkg (compute_logic_wrapper, dev-mem crossbar ID budget)
-localparam AxiIdWidthCore       = AxiIdWidthToUncore - $clog2(VexAxiPorts * CORE_NUMBER);
+// crossbar slave ports take the 1-bit VexRiscv ids as they are; the crossbar prepends $clog2(VexAxiPorts * CORE_NUMBER)
+// port-select bits (AxiIdWidthXbar = 1 + clog2(2 * CORE_NUMBER)). The VexRiscv ids are constant 0 (iBus AR, dBus AR/AW:
+// VexRiscvU55.v), so that LSB carries no information: it is dropped on the way to the uncore and re-appended as 0 on B/R
+// (pure wiring, no id remapper). The uncore id is therefore only the port-select bits (dpa_pkg::ce_IdWidthToUncore,
+// compute_logic_wrapper, dev-mem crossbar ID budget).
+localparam AxiIdWidthCore       = AxiIdWidthVex;
+localparam AxiIdWidthXbar       = AxiIdWidthCore + $clog2(VexAxiPorts * CORE_NUMBER);
 
-if (AxiIdWidthCore < AxiIdWidthVex) begin : gen_id_width_check
-    $error("compute_engine_vex: %0d cores (%0d AXI masters) do not fit in %0d uncore id bits",
-           CORE_NUMBER, VexAxiPorts * CORE_NUMBER, AxiIdWidthToUncore);
+if (AxiIdWidthToUncore != AxiIdWidthXbar - AxiIdWidthVex) begin : gen_id_width_check
+    $error("compute_engine_vex: dpa_pkg::ce_IdWidthToUncore (%0d) must be the %0d port-select bits of %0d cores (%0d AXI masters)",
+           AxiIdWidthToUncore, AxiIdWidthXbar - AxiIdWidthVex, CORE_NUMBER, VexAxiPorts * CORE_NUMBER);
 end
 
 // xbar config
@@ -198,28 +202,18 @@ for ( genvar i=0; i<CLUSTER_NUMBER; ++i) begin  : vex_cluster_gen
             .dbus           ( axi_vex[1]       )
         );
 
-        // 1-bit core ids -> crossbar slave port ids, zero extended (no remapping logic)
-        for (genvar k = 0; k < VexAxiPorts; ++k) begin : gen_iw
-            axi_iw_converter_intf #(
-                .AXI_SLV_PORT_ID_WIDTH        ( AxiIdWidthVex      ),
-                .AXI_MST_PORT_ID_WIDTH        ( AxiIdWidthCore     ),
-                .AXI_SLV_PORT_MAX_UNIQ_IDS    ( 2**AxiIdWidthVex   ),
-                .AXI_SLV_PORT_MAX_TXNS_PER_ID ( 4                  ),
-                .AXI_SLV_PORT_MAX_TXNS        ( 8                  ),
-                .AXI_MST_PORT_MAX_UNIQ_IDS    ( 2**AxiIdWidthVex   ),
-                .AXI_MST_PORT_MAX_TXNS_PER_ID ( 4                  ),
-                .AXI_ADDR_WIDTH               ( AxiAddrWidth       ),
-                .AXI_DATA_WIDTH               ( AxiDataWidth       ),
-                .AXI_USER_WIDTH               ( AxiUserWidth       )
-            ) i_iw_converter (
-                .clk_i  ( clk_cluster[i]                       ),
-                .rst_ni ( rst_cluster_n[i]                     ),
-                .slv    ( axi_vex[k]                           ),
-                .mst    ( axi_vex2xbar[VexAxiPorts * j + k]    )
-            );
-        end : gen_iw
+        // the VexRiscv buses go straight to the crossbar slave ports (same 1-bit id)
+        `AXI_ASSIGN(axi_vex2xbar[VexAxiPorts * j + 0], axi_vex[0])
+        `AXI_ASSIGN(axi_vex2xbar[VexAxiPorts * j + 1], axi_vex[1])
     end : core_gen
 
+    // crossbar master ports (1 + port-select bits) -> uncore (port-select bits only): the constant-0 LSB is dropped / re-appended
+    AXI_BUS #(
+        .AXI_ADDR_WIDTH ( AxiAddrWidth     ),
+        .AXI_DATA_WIDTH ( AxiDataWidth     ),
+        .AXI_ID_WIDTH   ( AxiIdWidthXbar   ),
+        .AXI_USER_WIDTH ( AxiUserWidth     )
+    ) axi_xbar_mst[3:0]();
     AXI_BUS #(
         .AXI_ADDR_WIDTH ( AxiAddrWidth     ),
         .AXI_DATA_WIDTH ( AxiDataWidth     ),
@@ -242,11 +236,63 @@ for ( genvar i=0; i<CLUSTER_NUMBER; ++i) begin  : vex_cluster_gen
         .rst_ni(rst_cluster_n[i]),
         .test_i('0),
         .slv_ports(axi_vex2xbar),
-        .mst_ports(axi_xbar2uncore),
+        .mst_ports(axi_xbar_mst),
         .addr_map_i(AddrMapUncore),
         .en_default_mst_port_i('0),
         .default_mst_port_i('0)
     );
+
+    for (genvar m = 0; m < 4; ++m) begin : gen_id_drop
+        assign axi_xbar2uncore[m].aw_id     = axi_xbar_mst[m].aw_id[AxiIdWidthXbar-1:AxiIdWidthVex];
+        assign axi_xbar2uncore[m].aw_addr   = axi_xbar_mst[m].aw_addr;
+        assign axi_xbar2uncore[m].aw_len    = axi_xbar_mst[m].aw_len;
+        assign axi_xbar2uncore[m].aw_size   = axi_xbar_mst[m].aw_size;
+        assign axi_xbar2uncore[m].aw_burst  = axi_xbar_mst[m].aw_burst;
+        assign axi_xbar2uncore[m].aw_lock   = axi_xbar_mst[m].aw_lock;
+        assign axi_xbar2uncore[m].aw_cache  = axi_xbar_mst[m].aw_cache;
+        assign axi_xbar2uncore[m].aw_prot   = axi_xbar_mst[m].aw_prot;
+        assign axi_xbar2uncore[m].aw_qos    = axi_xbar_mst[m].aw_qos;
+        assign axi_xbar2uncore[m].aw_region = axi_xbar_mst[m].aw_region;
+        assign axi_xbar2uncore[m].aw_atop   = axi_xbar_mst[m].aw_atop;
+        assign axi_xbar2uncore[m].aw_user   = axi_xbar_mst[m].aw_user;
+        assign axi_xbar2uncore[m].aw_valid  = axi_xbar_mst[m].aw_valid;
+        assign axi_xbar_mst[m].aw_ready     = axi_xbar2uncore[m].aw_ready;
+        `AXI_ASSIGN_W(axi_xbar2uncore[m], axi_xbar_mst[m])
+        assign axi_xbar_mst[m].b_id         = {axi_xbar2uncore[m].b_id, {AxiIdWidthVex{1'b0}}};
+        assign axi_xbar_mst[m].b_resp       = axi_xbar2uncore[m].b_resp;
+        assign axi_xbar_mst[m].b_user       = axi_xbar2uncore[m].b_user;
+        assign axi_xbar_mst[m].b_valid      = axi_xbar2uncore[m].b_valid;
+        assign axi_xbar2uncore[m].b_ready   = axi_xbar_mst[m].b_ready;
+        assign axi_xbar2uncore[m].ar_id     = axi_xbar_mst[m].ar_id[AxiIdWidthXbar-1:AxiIdWidthVex];
+        assign axi_xbar2uncore[m].ar_addr   = axi_xbar_mst[m].ar_addr;
+        assign axi_xbar2uncore[m].ar_len    = axi_xbar_mst[m].ar_len;
+        assign axi_xbar2uncore[m].ar_size   = axi_xbar_mst[m].ar_size;
+        assign axi_xbar2uncore[m].ar_burst  = axi_xbar_mst[m].ar_burst;
+        assign axi_xbar2uncore[m].ar_lock   = axi_xbar_mst[m].ar_lock;
+        assign axi_xbar2uncore[m].ar_cache  = axi_xbar_mst[m].ar_cache;
+        assign axi_xbar2uncore[m].ar_prot   = axi_xbar_mst[m].ar_prot;
+        assign axi_xbar2uncore[m].ar_qos    = axi_xbar_mst[m].ar_qos;
+        assign axi_xbar2uncore[m].ar_region = axi_xbar_mst[m].ar_region;
+        assign axi_xbar2uncore[m].ar_user   = axi_xbar_mst[m].ar_user;
+        assign axi_xbar2uncore[m].ar_valid  = axi_xbar_mst[m].ar_valid;
+        assign axi_xbar_mst[m].ar_ready     = axi_xbar2uncore[m].ar_ready;
+        assign axi_xbar_mst[m].r_id         = {axi_xbar2uncore[m].r_id, {AxiIdWidthVex{1'b0}}};
+        assign axi_xbar_mst[m].r_data       = axi_xbar2uncore[m].r_data;
+        assign axi_xbar_mst[m].r_resp       = axi_xbar2uncore[m].r_resp;
+        assign axi_xbar_mst[m].r_last       = axi_xbar2uncore[m].r_last;
+        assign axi_xbar_mst[m].r_user       = axi_xbar2uncore[m].r_user;
+        assign axi_xbar_mst[m].r_valid      = axi_xbar2uncore[m].r_valid;
+        assign axi_xbar2uncore[m].r_ready   = axi_xbar_mst[m].r_ready;
+`ifndef SYNTHESIS
+        // the dropped id bits must be the constant VexRiscv id (0): the response id re-appended above relies on it
+        always @(posedge clk_cluster[i]) if (rst_cluster_n[i]) begin
+            if (axi_xbar_mst[m].aw_valid && axi_xbar_mst[m].aw_id[AxiIdWidthVex-1:0] !== '0)
+                $error("compute_engine_vex: non-zero VexRiscv AW id %0h on uncore port %0d", axi_xbar_mst[m].aw_id[AxiIdWidthVex-1:0], m);
+            if (axi_xbar_mst[m].ar_valid && axi_xbar_mst[m].ar_id[AxiIdWidthVex-1:0] !== '0)
+                $error("compute_engine_vex: non-zero VexRiscv AR id %0h on uncore port %0d", axi_xbar_mst[m].ar_id[AxiIdWidthVex-1:0], m);
+        end
+`endif
+    end : gen_id_drop
 
     // to hbm
     `AXI_ASSIGN(axi_dram[i], axi_xbar2uncore[1])

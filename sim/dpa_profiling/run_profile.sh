@@ -7,7 +7,7 @@
 #   -P 2|3|all     profile(s) to run (default all)
 #   -s "64 128 .." packet sizes, Profile 2   (default "64 128 256 1024")
 #   -L "64 128"    cache line sizes          (default "64 128"; Profile 3 always uses the first one only unless -3L is given)
-#   -m "3"         packet modes for the main P2 matrix: 3 = header+payload through the cache (11), 1 = header only (01), 0 = memory only (00)
+#   -m "0 1 3"     packet modes for the main P2 matrix (default all three; one throughput + cache figure per mode): 3 = header+payload through the cache (11), 1 = header only (01), 0 = memory only (00)
 #   -e "1"         ENABLE_CACHE values for P2 (default "1")
 #   -S "1"         seeds (default "1"); every job is run for every seed
 #   -o DIR         output directory (default ./prof_out)
@@ -25,10 +25,10 @@ set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 TB=$ROOT/hw/reconic/compute/dpa/tb
-PROF=all; SIZES="64 128 256 1024"; LINES="64 128"; MODES="3"; ECS="1"; SEEDS="1"; OUT=./prof_out; JOBS=4; SIM=auto; UNL=1; EXTRA=1; LAT=40
+PROF=all; SIZES="64 128 256 1024"; CL_SIZES="64 128"; MODES="0 1 3"; ECS="1"; SEEDS="1"; OUT=./prof_out; JOBS=4; SIM=auto; UNL=1; EXTRA=1; LAT=40
 P3SIZES="64 512 1500"; ONLYPLOT=0; NOPLOT=0; KEY=""
 while [[ $# -gt 0 ]]; do case $1 in
-  -P) PROF=$2; shift 2;; -s) SIZES=$2; shift 2;; -L) LINES=$2; shift 2;; -m) MODES=$2; shift 2;; -e) ECS=$2; shift 2;;
+  -P) PROF=$2; shift 2;; -s) SIZES=$2; shift 2;; -L) CL_SIZES=$2; shift 2;; -m) MODES=$2; shift 2;; -e) ECS=$2; shift 2;;
   -S) SEEDS=$2; shift 2;; -o) OUT=$2; shift 2;; -j) JOBS=$2; shift 2;; -x) SIM=$2; shift 2;; -u) UNL=$2; shift 2;; -X) EXTRA=$2; shift 2;;
   -l) LAT=$2; shift 2;; -3s) P3SIZES=$2; shift 2;; -n) ONLYPLOT=1; shift;; -p) NOPLOT=1; shift;; -k) KEY=$2; shift 2;;
   -h|--help) sed -n 2,30p "$0"; exit 0;; *) echo "unknown option $1"; sed -n 2,30p "$0"; exit 2;; esac; done
@@ -41,34 +41,48 @@ case $SIM in xcelium) RUNNER=$TB/run_lane_tb_xcm.sh;; questa) RUNNER=$TB/run_lan
 if [[ $ONLYPLOT -eq 0 ]]; then
   mkdir -p "$OUT/logs" "$OUT/sim" "$OUT/build"
   BUILD=$OUT/build
+  # cache configuration of this run (plot_profile.py reads CACHE_N_ROB/CACHE_N_MSHR from it): package values; the runner's
+  # -W/-H defaults (4/1) equal the package defaults
+  PKG=$ROOT/hw/reconic/compute/cache_subsystem/cache_ss_pkg.sv
+  { echo "CACHE_SIZE=$(( $(sed -n 's/.*localparam int unsigned CACHE_SIZE *= *\([0-9 *]*\);.*/\1/p' "$PKG") ))"
+    for k in CACHE_N_ROB CACHE_N_MSHR; do echo "$k=$(sed -n "s/.*localparam int unsigned $k *= *\([0-9]*\);.*/\1/p" "$PKG")"; done
+    echo "CACHE_WAYS=$(sed -n 's/^`define CACHE_WAYS_DEFAULT *\([0-9]*\).*/\1/p' "$PKG")"
+    echo "CACHE_INDEX_HASH=$(sed -n 's/^`define CACHE_INDEX_HASH_DEFAULT *\([0-9]*\).*/\1/p' "$PKG")"; } > "$OUT/cache_cfg.txt"
   echo "simulator: $SIM ($RUNNER)  out: $OUT  jobs: $JOBS"
   # ---- firmware, once, before any parallel job (the runner would build it on first use: race)
   mk() { [[ -f $2 ]] || make -C "$ROOT/sw/dpa/$1" BUILD_DIR="$3" ${4:-} all > "$3.log" 2>&1 || { echo "build failed: $3.log"; exit 3; }; }
   mk bootrom/vex "$BUILD/bootrom/bootrom.sv" "$BUILD/bootrom"
   mk payloads/descriptors_test "$BUILD/fw/dpa_loopback.hex" "$BUILD/fw"
-  mk payloads/coherence_test "$BUILD/fw_coh/dpa_coh.hex" "$BUILD/fw_coh"
-  mk payloads/coherence_test "$BUILD/fw_coh_f1/dpa_coh.hex" "$BUILD/fw_coh_f1" FLUSH_MODE=1
-  mk payloads/coherence_test "$BUILD/fw_coh_f2/dpa_coh.hex" "$BUILD/fw_coh_f2" FLUSH_MODE=2
-  mk payloads/coherence_test "$BUILD/fw_coh_f0/dpa_coh.hex" "$BUILD/fw_coh_f0" FLUSH_MODE=0
+  # Profile 3 runs at the first line size only: the coherence payload's cache-alias helper must know it (CACHE_L)
+  CL0=${CL_SIZES%% *}
+  CSZ=$(sed -n 's/^CACHE_SIZE=//p' "$OUT/cache_cfg.txt"); CSL=$(python3 -I -c "print(int(__import__('sys').argv[1]).bit_length()-1)" "$CSZ")   # log2(cache_ss_pkg::CACHE_SIZE) for the alias helper
+  mk payloads/coherence_test "$BUILD/fw_coh/dpa_coh.hex" "$BUILD/fw_coh" "CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
+  mk payloads/coherence_test "$BUILD/fw_coh_f1/dpa_coh.hex" "$BUILD/fw_coh_f1" "FLUSH_MODE=1 CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
+  mk payloads/coherence_test "$BUILD/fw_coh_f2/dpa_coh.hex" "$BUILD/fw_coh_f2" "FLUSH_MODE=2 CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
+  mk payloads/coherence_test "$BUILD/fw_coh_f0/dpa_coh.hex" "$BUILD/fw_coh_f0" "FLUSH_MODE=0 CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
   LOOPHEX=$BUILD/fw/dpa_loopback.hex
 
   # ---- job list: name|L|EC|FM|plusargs     (FM empty = payload default; +loop jobs use the loopback payload)
   JL=$OUT/jobs.txt; : > "$JL"
-  # P2 sizing: warm-up 150 packets (RX ring fills), window 300, then 400 more packets keep the RX side saturated through the window
+  # P2 sizing. Window = CE posts 256 -> 640 (384 packets), RX saturated through the window end (npkts 1024).
+  # With the 128/128 rings the lane moved in waves of 128 packets and the window had to span whole waves. Since the ring split
+  # (RX 256, TX 128; the CE posts to the next free TX slot) there are no waves: shifting the window (posts 200..584, 320..704,
+  # 384..768, 256..1024) changes the rate by < 0.1% (2026-12-04, L=128, 256 B, modes 0 and 3); a start at 128 is ~0.5% low (warm-up).
   p2() { # name L EC mode size win extra...
     local n=$1 l=$2 e=$3 m=$4 sz=$5 w=$6 lat=${P2LAT:-$LAT}; shift 6
-    local skip=150 wend=450 npk=850
+    local skip=256 wend=640 npk=1024
     [[ $w -ne 0 ]] && { skip=20; wend=60; npk=60; }
     echo "$n|$l|$e||+loop +loopfw=$LOOPHEX +sz=$sz +mode=$m +win=$w +hbm_lat=$lat +npkts=$npk +skip=$skip +wend=$wend $*" >> "$JL"
   }
   if [[ $PROF == 2 || $PROF == all ]]; then
-    for l in $LINES; do for e in $ECS; do for m in $MODES; do for sz in $SIZES; do
+    for l in $CL_SIZES; do for e in $ECS; do for m in $MODES; do for sz in $SIZES; do
       p2 "p2_L${l}_ec${e}_m${m}_sz${sz}_sat" $l $e $m $sz 0
       [[ $UNL -eq 1 ]] && p2 "p2_L${l}_ec${e}_m${m}_sz${sz}_unl" $l $e $m $sz 1
     done; done; done; done
     if [[ $EXTRA -eq 1 ]]; then
-      l0=${LINES%% *}
+      l0=${CL_SIZES%% *}
       for m in 0 1; do for sz in 64 1024; do
+        [[ " $MODES " == *" $m "* && " $SIZES " == *" $sz "* && " $ECS " == *" 1 "* ]] && continue   # already in the main matrix
         p2 "p2_L${l0}_ec1_m${m}_sz${sz}_sat" $l0 1 $m $sz 0
         [[ $UNL -eq 1 ]] && p2 "p2_L${l0}_ec1_m${m}_sz${sz}_unl" $l0 1 $m $sz 1
       done; done
@@ -79,7 +93,7 @@ if [[ $ONLYPLOT -eq 0 ]]; then
     fi
   fi
   if [[ $PROF == 3 || $PROF == all ]]; then
-    l0=${LINES%% *}
+    l0=${CL_SIZES%% *}
     for fm in 1 2; do for e in 0 1; do for sz in $P3SIZES; do
       # coherence payload: the CE reads and rewrites the packet; window 100 packets after 40 warm-up
       # EC=0: +nocheck (the TX data check fails by design at small sizes: the CE's narrow stores are not complete when the PR reads, see README)

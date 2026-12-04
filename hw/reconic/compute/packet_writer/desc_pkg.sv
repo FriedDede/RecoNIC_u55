@@ -16,8 +16,8 @@ typedef struct packed {
 parameter int DESC_WIDTH = $bits(desc_t);
 parameter int DESC_WIDTH_BYTES = $bits(desc_t)/8;
 
-parameter int NUM_DESCRIPTORS = 128;
-
-typedef desc_t [NUM_DESCRIPTORS-1:0] desc_ring_t;
+// RX and TX ring sizes (powers of two): the 4 KB lane desc_mem window holds 256 RX entries (2 KB) and 128 TX entries (1 KB)
+parameter int NUM_RX_DESC = 256;
+parameter int NUM_TX_DESC = 128;
 
 endpackage

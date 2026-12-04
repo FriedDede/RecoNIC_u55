@@ -6,11 +6,13 @@
 #   -b bench   lane (tb_dpa_lane, default), wrapper (tb_dpa_wrapper), dm (tb_dpa_dm)
 #   -t test    +test=<name> (see the header of tb_dpa_lane.sv / tb_dpa_wrapper.sv / tb_dpa_dm.sv)
 #   -s seed    seed (+seed and -sv_seed), default 1
-#   -L bytes   CACHE_BLOCK_SIZE (64 default, 128, 256): scratch copy of cache_ss_pkg
+#   -L bytes   CACHE_BLOCK_SIZE (64, 128, 256; always overrides the package default): scratch copy of cache_ss_pkg
 #   -e 0|1     ENABLE_CACHE (lane bench: parameter EC; wrapper bench: scratch copy of dpa_pkg)
 #   -g N=V     extra top-level parameter override (vopt -G), repeatable
 #   -p arg     extra vsim plusarg, repeatable
 #   -o dir     output root (default $DPA_TB_OUT or /tmp/dpa_lane_tb)
+#   -W ways    lane cache associativity (cache_ss_pkg::CACHE_WAYS: compile define CACHE_WAYS_DEFAULT + firmware CACHE_WAYS), 1/2/4/8, default 4 (= the package default)
+#   -H 0|1     lane cache index hash (cache_ss_pkg::CACHE_INDEX_HASH: compile define CACHE_INDEX_HASH_DEFAULT + firmware CACHE_HASH), default 1
 #   -F n       coherence payload FLUSH_MODE (0 none, 1 whole D$, 2 single lines); default = the payload Makefile default
 #   -w         waves (log -r /*)    -c  coverage (+cover, ucdb)    -n  reuse the compiled library of this config
 # Output dir: <outroot>/<bench>_<test>_s<seed>_L<L>_ec<E>/ (simulate.log), compiled library in <outroot>/cfg_<bench>_L<L>_ec<E>/
@@ -18,10 +20,10 @@
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../../../../.." && pwd)"
-BENCH=lane; TEST=basic; SEED=1; LINE=64; EC=1; GOPTS=(); PLUS=(); OUTROOT=${DPA_TB_OUT:-/tmp/dpa_lane_tb}; WAVES=0; COV=0; REUSE=0; FM=
-while getopts "b:t:s:L:e:g:p:o:F:wcn" o; do case $o in
+BENCH=lane; TEST=basic; SEED=1; LINE=64; EC=1; GOPTS=(); PLUS=(); OUTROOT=${DPA_TB_OUT:-/tmp/dpa_lane_tb}; WAVES=0; COV=0; REUSE=0; FM=; WAYS=4; HASH=1
+while getopts "b:t:s:L:e:g:p:o:F:W:H:wcn" o; do case $o in
   b) BENCH=$OPTARG;; t) TEST=$OPTARG;; s) SEED=$OPTARG;; L) LINE=$OPTARG;; e) EC=$OPTARG;; g) GOPTS+=("-G$OPTARG");;
-  p) PLUS+=("$OPTARG");; o) OUTROOT=$OPTARG;; F) FM=$OPTARG;; w) WAVES=1;; c) COV=1;; n) REUSE=1;; *) sed -n 2,18p "$0"; exit 2;; esac; done
+  p) PLUS+=("$OPTARG");; o) OUTROOT=$OPTARG;; F) FM=$OPTARG;; W) WAYS=$OPTARG;; H) HASH=$OPTARG;; w) WAVES=1;; c) COV=1;; n) REUSE=1;; *) sed -n 2,20p "$0"; exit 2;; esac; done
 
 export QUESTA_HOME=${QUESTA_HOME:-/work/eda/Siemens/2023-24/RHELx86/QUESTA-CORE-PRIME_2023.4/questasim/linux_x86_64}
 export PATH="$QUESTA_HOME:$PATH"
@@ -32,10 +34,14 @@ VIVADO_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v vivado)")")")
 BUILD=${DPA_TB_BUILD:-$OUTROOT/build}          # firmware, bootrom, file lists
 VEX_RTL=$ROOT/build/au55c/compute_engine/vexriscv/VexRiscvU55.v
 case $BENCH in lane) TOP=tb_dpa_lane;; wrapper) TOP=tb_dpa_wrapper;; dm) TOP=tb_dpa_dm;; *) echo "bad bench"; exit 2;; esac
-CFG=cfg_${BENCH}_L${LINE}_ec${EC}${CFGTAG:-}
+# the cache geometry is part of the build: names get a suffix only for a non-default way count / hash (4 ways, hash on)
+WH=""; [[ $WAYS -ne 4 || $HASH -ne 1 ]] && WH=_w${WAYS}h${HASH}
+CFG=cfg_${BENCH}_L${LINE}_ec${EC}${WH}${CFGTAG:-}
 CFGDIR=$OUTROOT/$CFG
-RUNDIR=$OUTROOT/${BENCH}_${TEST}_s${SEED}_L${LINE}_ec${EC}${CFGTAG:-}${FM:+_f$FM}${RUNTAG:-}
+RUNDIR=$OUTROOT/${BENCH}_${TEST}_s${SEED}_L${LINE}_ec${EC}${WH}${CFGTAG:-}${FM:+_f$FM}${RUNTAG:-}
 mkdir -p "$BUILD" "$OUTROOT"
+# one builder per config: parallel launches wait on the lock, then reuse the finished build (-n)
+exec 9>"$OUTROOT/$CFG.lock"; flock 9
 
 # ---- firmware (bootrom with mailbox, loopback payload): once per outroot
 if [[ ! -f $BUILD/bootrom/bootrom.sv ]]; then
@@ -47,9 +53,9 @@ fi
 HEX=$BUILD/fw/dpa_loopback.hex
 # coherence payload (CE reads and transforms the packets) for the coh* tests
 if [[ $TEST == coh* || $TEST == perf ]]; then
-  FWD=fw_coh${FM:+_f$FM}
+  FWD=fw_coh_L${LINE}${WH}${FM:+_f$FM}
   if [[ ! -f $BUILD/$FWD/dpa_coh.hex ]]; then
-    make -C "$ROOT/sw/dpa/payloads/coherence_test" BUILD_DIR="$BUILD/$FWD" ${FM:+FLUSH_MODE=$FM} all > "$BUILD/$FWD.log" 2>&1 || { echo "coherence payload build failed ($BUILD/$FWD.log)"; exit 3; }
+    make -C "$ROOT/sw/dpa/payloads/coherence_test" BUILD_DIR="$BUILD/$FWD" CACHE_L=$LINE CACHE_SIZE_LOG2=$(python3 -I -c "import re,sys;m=re.search(r'CACHE_SIZE\s*=\s*([0-9]+)\s*\*\s*([0-9]+)',open(sys.argv[1]).read());print((int(m.group(1))*int(m.group(2))).bit_length()-1)" "$ROOT/hw/reconic/compute/cache_subsystem/cache_ss_pkg.sv") CACHE_WAYS=$WAYS CACHE_HASH=$HASH ${FM:+FLUSH_MODE=$FM} all > "$BUILD/$FWD.log" 2>&1 || { echo "coherence payload build failed ($BUILD/$FWD.log)"; exit 3; }
   fi
   HEX=$BUILD/$FWD/dpa_coh.hex
 fi
@@ -61,7 +67,7 @@ if [[ $REUSE -eq 0 || ! -f $CFGDIR/.done ]]; then
   python3 -I "$ROOT/hw/reconic/compute/gen_ce_filelist.py" -tool questasim -core vex -bootrom "$BUILD/bootrom/bootrom.sv" -vex-rtl "$VEX_RTL" -o fl > fl.log 2>&1 || { echo "gen_ce_filelist failed"; cat fl.log; exit 3; }
   # scratch package copies (line size / ENABLE_CACHE): the file list holds paths relative to fl/
   CS=$(grep -n 'cache_ss_pkg.sv' fl/dpa.f | head -1 | cut -d: -f1)
-  if [[ $LINE -ne 64 ]]; then
+  if true; then   # always: the package default line size is not 64 any more
     mkdir -p pk; sed -E "s/(CACHE_BLOCK_SIZE *= *)[0-9]+/\1$LINE/" "$ROOT/hw/reconic/compute/cache_subsystem/cache_ss_pkg.sv" > pk/cache_ss_pkg.sv
     sed -i "${CS}s#.*#$CFGDIR/pk/cache_ss_pkg.sv#" fl/dpa.f
   fi
@@ -80,7 +86,7 @@ if [[ $REUSE -eq 0 || ! -f $CFGDIR/.done ]]; then
   if [[ $BENCH == dm ]]; then SRCS=("$ROOT/hw/reconic/compute/packet_writer/dm_control.sv" "$ROOT/hw/reconic/compute/packet_writer/dma_packet_writer.sv"); fi
   CLKIP=$ROOT/sim/build/ip/xlnx_clk_gen_cluster   # Vivado-generated MMCM wrapper of the CE clock generator (sim flow output, read only)
   vlog -64 -timescale 1ns/1ps "$CLKIP/xlnx_clk_gen_cluster_clk_wiz.v" "$CLKIP/xlnx_clk_gen_cluster.v" -work work -l clkip.log > /dev/null
-  vlog -64 -sv -mfcu -timescale 1ns/1ps +define+CE_VEX +define+QUESTA "${COVC[@]}" -F fl/dpa_inc.f -F fl/dpa.f "${SRCS[@]}" \
+  vlog -64 -sv -mfcu -timescale 1ns/1ps +define+CE_VEX +define+QUESTA +define+CACHE_WAYS_DEFAULT=$WAYS +define+CACHE_INDEX_HASH_DEFAULT=$HASH "${COVC[@]}" -F fl/dpa_inc.f -F fl/dpa.f "${SRCS[@]}" \
        "$HERE/dpa_tb_lib.sv" +incdir+"$HERE" "$HERE/$TOP.sv" "$VIVADO_DIR/data/verilog/src/glbl.v" -l compile.log > /dev/null
   grep -E '^\*\* (Error|Fatal)' compile.log | head -20
   if ! grep -qE 'Errors: 0,' compile.log; then echo "compile FAILED ($CFGDIR/compile.log)"; exit 4; fi
@@ -91,6 +97,7 @@ if [[ $REUSE -eq 0 || ! -f $CFGDIR/.done ]]; then
   touch .done
 fi
 
+exec 9>&-   # release the build lock
 # ---- run
 rm -rf "$RUNDIR"; mkdir -p "$RUNDIR"; cd "$RUNDIR" || exit 2
 [[ $TEST == perf ]] && PLUS+=(+perf)
@@ -98,7 +105,7 @@ DO=""; [[ $WAVES -eq 1 ]] && DO+="log -r /*; "
 [[ $COV -eq 1 ]] && DO+="coverage save -onexit cov.ucdb; "
 DO+="run -all; quit -f"
 VSIMC=(); [[ $COV -eq 1 ]] && VSIMC=(-coverage)
-echo "run: bench=$BENCH test=$TEST seed=$SEED L=$LINE EC=$EC out=$RUNDIR"
+echo "run: bench=$BENCH test=$TEST seed=$SEED L=$LINE EC=$EC W=$WAYS H=$HASH out=$RUNDIR"
 t0=$(date +%s)
 vsim -64 -c -modelsimini "$CFGDIR/modelsim.ini" -lib "$CFGDIR/work" "${VSIMC[@]}" -onfinish exit -sv_seed "$SEED" tb_opt \
      +test="$TEST" +seed="$SEED" +payload="$HEX" "${PLUS[@]}" -do "$DO" -l simulate.log > /dev/null 2>&1

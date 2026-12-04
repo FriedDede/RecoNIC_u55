@@ -3,15 +3,16 @@
 //   [A] CE core-cycle classification (core clock): retire / flush stall / load waits for older store B / D$ refill / uncached read /
 //       I$ refill / store back-pressure / fence stall / other. One class per core cycle (priority in the always block).
 //   [B] CE event latencies: uncached reads by ring region, stores AW->B by region (TX post, RX re-arm, other desc, DRAM), I$ refills.
-//   [C] lane cache (cache_filter) busy by owner (I$ / D$ / PW+PR), state occupancy, hit / miss / evict by owner, invalidation cycles,
-//       CE requests waiting at the cache input split by what holds the filter.
+//   [C] lane cache v2 (cache_filter, pipelined): busy = lookups in S2 by owner (I$ / D$ / PW+PR), hit / miss / dirty victim by owner (s2_hit, s2_vdirty),
+//       fills / full-line-skip misses (s2_fill), ROB depth, fills and write-backs in flight (rob_cnt, fills_out, wb_out), flush / invalidation cycles,
+//       CE requests waiting at the cache input split by why (flush/invalidation, filter accepts others, credits or hazard).
 //   [D] hbm_mux master side (AR/AW/W/R busy), desc_mux per master (grants, wait cycles) and desc_mem port, packet_reader in-flight
 //       histogram, dm_control stage state histograms, RX input blocking, TX beats.
 //   [E] per-packet end-to-end latency and its stage split (RX first beat -> PW VALID write -> CE sees VALID -> CE TX post ->
 //       PR reads VALID -> first TX beat), min/avg/p99.
 // Report lines: "PROF[tag] <group>: key=value ..." (parsed by sim/dpa_profiling/plot_profile.py). Times in ns, cycles are 4 ns (axis) / core clock.
 
-  `define PF_CF  dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance
+  `define PF_CF  `LCF
   `define PF_DRAM dut.axim_dpa_to_dram[0]
   `define PF_DM  dut.pw_inst.dm_control_instance
 
@@ -171,14 +172,14 @@
   stw_t pe_stq [$];
 
   function automatic int pf_ur_reg(logic [31:0] a);
-    if (a >= 32'h1000_0800 && a < 32'h1000_0C00) return 0;
+    if (a >= 32'h1000_0400 && a < 32'h1000_0C00) return 0;
     if (a >= 32'h1000_0C00 && a < 32'h1000_1000) return 1;
     if (a >= 32'h1000_0000 && a < 32'h1000_1000) return 2;
     return 3;
   endfunction
   function automatic int pf_st_reg(logic [31:0] a);
     if (a >= 32'h1000_0C00 && a < 32'h1000_1000) return 0;
-    if (a >= 32'h1000_0800 && a < 32'h1000_0C00) return 1;
+    if (a >= 32'h1000_0400 && a < 32'h1000_0C00) return 1;
     if (a >= 32'h1000_0000 && a < 32'h1000_1000) return 2;
     return 3;
   endfunction
@@ -253,8 +254,18 @@
   longint unsigned pf_cf_any = 0, pf_cf_idle_rdy = 0;
   longint unsigned pf_cf_occ [2][16];
   longint unsigned pf_cf_chk [3][2][3];        // owner, rw, 0 hit / 1 clean miss / 2 dirty miss (evict)
+  longint unsigned pf_cf_rob_sum = 0, pf_cf_fill_sum = 0, pf_cf_wbo_sum = 0;
+  longint unsigned pf_cf_rob_ne = 0, pf_cf_fill_ne = 0, pf_cf_wb_ne = 0;   // cycles with rob_cnt / fills_out / wb_out > 0
+  longint unsigned pf_cf_fill = 0, pf_cf_nofill = 0, pf_cf_vict = 0;       // lookups: fills issued, misses without fill (full-line write skip), dirty victims
   longint unsigned pf_cf_flush_cyc = 0, pf_cf_invv_cyc = 0, pf_cf_blk_inv = 0;
-  longint unsigned pf_ce_wait [2][4];          // [ar/aw][holder: 0 idle(arb/tag wait) 1 PW/PR 2 CE 3 inval]
+  // per-set use of the lane cache (CACHE_WAYS-way set associative, PF_NSET sets): lookups by owner (I$ / D$ / PW+PR), misses, distinct tags seen per set,
+  // lookups per way (s2_way: hit way or allocated way)
+  localparam int PF_NSET = cache_ss_pkg::CACHE_SIZE / (L * cache_ss_pkg::CACHE_WAYS);
+  longint unsigned pf_set_way [PF_NSET][cache_ss_pkg::CACHE_WAYS];
+  longint unsigned pf_set_lk [3][PF_NSET];
+  longint unsigned pf_set_miss [PF_NSET];
+  bit              pf_set_tags [PF_NSET][int unsigned];
+  longint unsigned pf_ce_wait [2][4];          // [ar/aw][holder: 0 no accept (credits/hazard/burst wait) 1 filter accepts PW/PR 2 filter accepts CE 3 inval/flush]
   // hbm_mux master side
   longint unsigned pf_hb_ar = 0, pf_hb_aw = 0, pf_hb_w = 0, pf_hb_r = 0, pf_hb_arst = 0, pf_hb_awst = 0, pf_hb_wst = 0, pf_hb_rst = 0, pf_hb_bhs = 0;
   // desc_mux
@@ -270,6 +281,9 @@
   function automatic void pa_clear();
     for (int o = 0; o < 3; o++) for (int r = 0; r < 2; r++) begin pf_cf_busy[o][r] = 0; for (int k = 0; k < 3; k++) pf_cf_chk[o][r][k] = 0; end
     for (int r = 0; r < 2; r++) begin for (int s = 0; s < 16; s++) pf_cf_occ[r][s] = 0; for (int h = 0; h < 4; h++) pf_ce_wait[r][h] = 0; end
+    pf_cf_rob_sum = 0; pf_cf_fill_sum = 0; pf_cf_wbo_sum = 0; pf_cf_rob_ne = 0; pf_cf_fill_ne = 0; pf_cf_wb_ne = 0;
+    pf_cf_fill = 0; pf_cf_nofill = 0; pf_cf_vict = 0;
+    for (int i = 0; i < PF_NSET; i++) begin for (int o = 0; o < 3; o++) pf_set_lk[o][i] = 0; pf_set_miss[i] = 0; pf_set_tags[i].delete(); for (int w = 0; w < cache_ss_pkg::CACHE_WAYS; w++) pf_set_way[i][w] = 0; end
     pf_cf_any = 0; pf_cf_flush_cyc = 0; pf_cf_invv_cyc = 0; pf_cf_blk_inv = 0;
     pf_hb_ar = 0; pf_hb_aw = 0; pf_hb_w = 0; pf_hb_r = 0; pf_hb_arst = 0; pf_hb_awst = 0; pf_hb_wst = 0; pf_hb_rst = 0; pf_hb_bhs = 0;
     for (int p = 0; p < 4; p++) begin pf_dm_ar[p] = 0; pf_dm_aw[p] = 0; pf_dm_arw[p] = 0; pf_dm_aww[p] = 0; pf_dm_rb[p] = 0; end
@@ -294,23 +308,49 @@
     return id[3] ? 2 : (id[2] ? 1 : 0);
   endfunction
 
+  // v2 cache: "busy" = a lookup in S2 (one request per cycle, owner = s2_q.id); occupancy slots 1..8 now histogram rob_cnt (r1..r8 = 0, 1-3, 4-7, 8-15,
+  // 16-31, 32-47, 48-63, 64) and fills_out (w1..w8 = 0, 1-3, 4-7, 8-11, 12-15, 16-23, 24-31, 32); cfocc keeps its key names.
+  function automatic int pf_bkt_rob(int v);
+    return (v == 0) ? 1 : (v < 4) ? 2 : (v < 8) ? 3 : (v < 16) ? 4 : (v < 32) ? 5 : (v < 48) ? 6 : (v < 64) ? 7 : 8;
+  endfunction
+  function automatic int pf_bkt_fill(int v);
+    return (v == 0) ? 1 : (v < 4) ? 2 : (v < 8) ? 3 : (v < 12) ? 4 : (v < 16) ? 5 : (v < 24) ? 6 : (v < 32) ? 7 : 8;
+  endfunction
   if (EC) begin : gen_pa_cf
+    // why a CE request is stuck at the cache input (its 2-deep AR/AW queue is full): flush/invalidation, or the filter is accepting others, or no accept
+    function automatic int pf_holder();
+      if (`PF_CF.tag_ram_state != 2'd1 || `PF_CF.invalid_valid) return 3;
+      if (`PF_CF.accept) return pa_owner(`PF_CF.s0_req.id) == 2 ? 1 : 2;
+      return 0;
+    endfunction
     always @(posedge axis_clk) if (perf_en && perf_run) begin
-      automatic bit rb = (`PF_CF.r_state != 4'd0), wb = (`PF_CF.w_state != 4'd0);
-      automatic int own = 0;
-      if (rb) own = pa_owner(`PF_CF.r_latched_id); else if (wb) own = pa_owner(`PF_CF.w_latched_id);
-      pf_cf_occ[0][int'(`PF_CF.r_state)]++; pf_cf_occ[1][int'(`PF_CF.w_state)]++;
-      if (rb || wb) begin pf_cf_any++; pf_cf_busy[own][wb ? 1 : 0]++; end
-      if (`PF_CF.r_state == 4'd1) pf_cf_chk[pa_owner(`PF_CF.r_latched_id)][0][`PF_CF.read_is_hit ? 0 : (`PF_CF.tag_rdata.dirty ? 2 : 1)]++;
-      if (`PF_CF.w_state == 4'd1) pf_cf_chk[pa_owner(`PF_CF.w_latched_id)][1][`PF_CF.write_is_hit ? 0 : (`PF_CF.tag_rdata.dirty ? 2 : 1)]++;
+      automatic bit lk = `PF_CF.s2_v_q;
+      automatic bit lw = `PF_CF.s2_q.is_wr;
+      automatic int own = lk ? pa_owner(`PF_CF.s2_q.id) : 0;
+      pf_cf_occ[0][pf_bkt_rob(int'(`PF_CF.rob_cnt))]++; pf_cf_occ[1][pf_bkt_fill(int'(`PF_CF.fills_out))]++;
+      pf_cf_rob_sum += int'(`PF_CF.rob_cnt); pf_cf_fill_sum += int'(`PF_CF.fills_out); pf_cf_wbo_sum += int'(`PF_CF.wb_out);
+      if (`PF_CF.rob_cnt != 0) pf_cf_rob_ne++;
+      if (`PF_CF.fills_out != 0) pf_cf_fill_ne++;
+      if (`PF_CF.wb_out != 0) pf_cf_wb_ne++;
+      if (lk) begin
+        if (`PF_CF.s2_fill) pf_cf_fill++; else if (!`PF_CF.s2_hit) pf_cf_nofill++;
+        if (`PF_CF.s2_vdirty) pf_cf_vict++;
+        begin
+          automatic int unsigned ix = int'(`PF_CF.s2_q.idx);
+          pf_set_lk[own][ix]++; if (!`PF_CF.s2_hit) pf_set_miss[ix]++; pf_set_tags[ix][int'(`PF_CF.s2_q.tag)] = 1;
+          pf_set_way[ix][int'(`PF_CF.s2_way)]++;
+        end
+        pf_cf_any++; pf_cf_busy[own][lw ? 1 : 0]++;
+        pf_cf_chk[own][lw ? 1 : 0][`PF_CF.s2_hit ? 0 : (`PF_CF.s2_vdirty ? 2 : 1)]++;
+      end
       if (`PF_CF.tag_ram_state == 2'd2 || `PF_CF.tag_ram_state == 2'd3) pf_cf_flush_cyc++;
       if (`PF_CF.invalid_valid) pf_cf_invv_cyc++;
-      // CE request waiting at the cache input, by what holds the filter
+      // CE request waiting at the cache input, by what is in the lookup
       if (dut.axim_ce_to_cache[0].ar_valid && !dut.axim_ce_to_cache[0].ar_ready) begin
-        pf_ce_wait[0][(rb || wb) ? ((own == 2) ? 1 : 2) : (`PF_CF.invalid_valid ? 3 : 0)]++;
+        pf_ce_wait[0][pf_holder()]++;
       end
       if (dut.axim_ce_to_cache[0].aw_valid && !dut.axim_ce_to_cache[0].aw_ready) begin
-        pf_ce_wait[1][(rb || wb) ? ((own == 2) ? 1 : 2) : (`PF_CF.invalid_valid ? 3 : 0)]++;
+        pf_ce_wait[1][pf_holder()]++;
       end
     end
   end
@@ -346,9 +386,9 @@
   end
 
   // ---------------------------------------------------------------- [E] packet latency and its stage split
-  // Events are stored per ring slot (the PW, CE, PR and TX all walk the 128-entry rings in order); the first TX beat of the k-th
-  // packet belongs to slot k % 128. RX accept / presentation times are FIFOs (they run ahead of the ring).
-  real pl_t_pwv [128], pl_t_ce [128], pl_t_post [128], pl_t_pr [128];
+  // Events are stored per ring slot (the PW and CE walk the 256-entry RX ring, the CE post and PR the 128-entry TX ring, all in order); the first TX beat
+  // of the k-th packet belongs to RX slot k % 256 and TX slot k % 128. RX accept / presentation times are FIFOs (they run ahead of the ring).
+  real pl_t_pwv [256], pl_t_ce [256], pl_t_post [128], pl_t_pr [128];
   real pl_acc_q[$], pl_in_q[$];
   real pl_s [6][$];      // 0 e2e (accept -> first TX beat), 1 RX->PW VALID, 2 VALID->CE sees, 3 CE handle->post, 4 post->PR VALID, 5 PR VALID->first TX beat
   real pl_off [$];       // offered (first beat presented) -> first TX beat
@@ -362,7 +402,7 @@
     if (dut.axim_pw_to_desc.aw_valid && dut.axim_pw_to_desc.aw_ready) pl_pw_aw_a = dut.axim_pw_to_desc.aw_addr;
     if (dut.axim_pw_to_desc.w_valid && dut.axim_pw_to_desc.w_ready) begin
       automatic desc_pkg::desc_t d; d = dut.axim_pw_to_desc.w_data;
-      if (d.tag == desc_pkg::VALID) pl_t_pwv[((pl_pw_aw_a - 32'h800) >> 3) & 127] = $realtime;
+      if (d.tag == desc_pkg::VALID) pl_t_pwv[((pl_pw_aw_a - 32'h400) >> 3) & 255] = $realtime;
     end
     // PR fetches a VALID TX descriptor (burst of sequential 8 B beats)
     if (dut.axim_pr_to_desc.ar_valid && dut.axim_pr_to_desc.ar_ready) begin pl_pr_a = dut.axim_pr_to_desc.ar_addr; pl_pr_beat = 0; end
@@ -374,14 +414,14 @@
     // first TX beat of packet pl_txk
     if (tx_tvalid && tx_tready) begin
       if (!pl_tx_in_pkt) begin
-        automatic int sl = int'(pl_txk % 128);
+        automatic int sl = int'(pl_txk % 256), st = int'(pl_txk % 128);   // RX slot, TX slot
         automatic real t = $realtime;
         if (pl_acc_q.size() > 0) begin
           automatic real ta = pl_acc_q.pop_front(), tin = pl_in_q.pop_front();
           if (perf_run) begin
             pl_s[0].push_back(t - ta); pl_off.push_back(t - tin);
-            pl_s[1].push_back(pl_t_pwv[sl] - ta); pl_s[2].push_back(pl_t_ce[sl] - pl_t_pwv[sl]); pl_s[3].push_back(pl_t_post[sl] - pl_t_ce[sl]);
-            pl_s[4].push_back(pl_t_pr[sl] - pl_t_post[sl]); pl_s[5].push_back(t - pl_t_pr[sl]);
+            pl_s[1].push_back(pl_t_pwv[sl] - ta); pl_s[2].push_back(pl_t_ce[sl] - pl_t_pwv[sl]); pl_s[3].push_back(pl_t_post[st] - pl_t_ce[sl]);
+            pl_s[4].push_back(pl_t_pr[st] - pl_t_post[st]); pl_s[5].push_back(t - pl_t_pr[st]);
           end
         end
         pl_txk++;
@@ -390,7 +430,7 @@
     end
   end
   // CE-side events come from the perf probes (pf_n_valid: CE reads a VALID RX entry; pf_n_post: TX tag post; counted, since the CE walks the ring in order)
-  always @(pf_n_valid) pl_t_ce[(pf_n_valid - 1) % 128] = $realtime;    // the CE handles the ring in order: k-th VALID <-> slot (k-1) % 128
+  always @(pf_n_valid) pl_t_ce[(pf_n_valid - 1) % 256] = $realtime;    // the CE handles the ring in order: k-th VALID <-> RX slot (k-1) % 256
   always @(pf_n_post)  pl_t_post[(pf_n_post - 1) % 128] = $realtime;
 
   function automatic string pl_stat(real q[$]);
@@ -445,8 +485,42 @@
                  real'(pf_cf_chk[o][r][0])/np, real'(pf_cf_chk[o][r][1])/np, real'(pf_cf_chk[o][r][2])/np);
       s = $sformatf("PROF[%s] cfocc:", tag);
       for (int r = 0; r < 2; r++) for (int st = 1; st < 9; st++) s = {s, $sformatf(" %s%0d=%0.4f", r ? "w" : "r", st, (r ? pf_cf_occ[1][st] : pf_cf_occ[0][st]) / wc)};
-      $display("%s (state: 1 CHECK_TAG 2 EVICT 3 WAIT_EVICT 4 FETCH 5 WAIT_MEM 6 ACCESS 7 WAIT_CACHE 8 TAG_WAIT)", s);
-      $display("PROF[%s] cewait: ar_idle=%0.2f ar_pw=%0.2f ar_ce=%0.2f ar_inv=%0.2f aw_idle=%0.2f aw_pw=%0.2f aw_ce=%0.2f aw_inv=%0.2f (CE request waiting at cache input, axis cycles/pkt, by holder)",
+      $display("%s (v2: r = rob_cnt bucket 0,1-3,4-7,8-15,16-31,32-47,48-63,64; w = fills_out bucket 0,1-3,4-7,8-11,12-15,16-23,24-31,32)", s);
+      $display("PROF[%s] cfdepth: rob=%0.2f fills=%0.2f wb=%0.2f rob_ne=%0.4f fill_ne=%0.4f wb_ne=%0.4f (average credits in use; *_ne = fraction of window cycles with rob_cnt/fills_out/wb_out > 0)",
+               tag, pf_cf_rob_sum/wc, pf_cf_fill_sum/wc, pf_cf_wbo_sum/wc, pf_cf_rob_ne/wc, pf_cf_fill_ne/wc, pf_cf_wb_ne/wc);
+      $display("PROF[%s] cffill: fill=%0.3f nofill=%0.3f victim=%0.3f (per pkt: lookups that issue a line fill, misses without fill = full-line write skip, dirty victims = write-backs)",
+               tag, real'(pf_cf_fill)/np, real'(pf_cf_nofill)/np, real'(pf_cf_vict)/np);
+      begin   // cfsets: how much of the cache the window touched (per-set table in cfsets_<tag>.txt)
+        int t_all = 0, t_own [3] = '{0, 0, 0}, mt = 0, n90 = 0, fd, wu_max = 0; longint unsigned lk_sum = 0, acc = 0, ms = 0, ms_multi = 0; real tg_sum = 0, wu_sum = 0;
+        longint unsigned lk_s [$];
+        for (int i = 0; i < PF_NSET; i++) begin
+          longint unsigned l = pf_set_lk[0][i] + pf_set_lk[1][i] + pf_set_lk[2][i];
+          if (l) begin
+            int wu = 0;
+            t_all++; tg_sum += pf_set_tags[i].num(); if (pf_set_tags[i].num() > mt) mt = pf_set_tags[i].num();
+            for (int w = 0; w < cache_ss_pkg::CACHE_WAYS; w++) if (pf_set_way[i][w] != 0) wu++;
+            wu_sum += wu; if (wu > wu_max) wu_max = wu;
+          end
+          for (int o = 0; o < 3; o++) if (pf_set_lk[o][i]) t_own[o]++;
+          lk_sum += l; lk_s.push_back(l); ms += pf_set_miss[i]; if (pf_set_tags[i].num() > 1) ms_multi += pf_set_miss[i];
+        end
+        lk_s.rsort(); foreach (lk_s[i]) begin if (acc * 10 >= lk_sum * 9) break; acc += lk_s[i]; n90++; end
+        $display("PROF[%s] cfsets: nsets=%0d line=%0d touched=%0d frac=%0.4f i=%0d d=%0d pw=%0d tags_avg=%0.2f tags_max=%0d sets90=%0d miss=%0d miss_multitag=%0d ways=%0d ways_used_avg=%0.2f ways_used_max=%0d (sets with >=1 lookup in the window; tags = distinct tags per touched set; sets90 = fewest sets holding 90%% of lookups; ways = associativity, ways_used = distinct ways looked up per touched set)",
+                 tag, PF_NSET, L, t_all, real'(t_all) / PF_NSET, t_own[0], t_own[1], t_own[2], t_all ? tg_sum / t_all : 0.0, mt, n90, ms, ms_multi,
+                 cache_ss_pkg::CACHE_WAYS, t_all ? wu_sum / t_all : 0.0, wu_max);
+        fd = $fopen($sformatf("cfsets_%s.txt", tag), "w");
+        if (fd) begin
+          $fdisplay(fd, "# set lk_i lk_d lk_pw miss lk_w0..lk_w%0d ntags tags(hex, line address = {tag, set ^ fold(tag), %0d'b0}; set = hashed index, fold = cache_ss_pkg::cache_fold_tag, hash %0d; lk_w* = lookups per way, %0d ways)", cache_ss_pkg::CACHE_WAYS - 1, $clog2(L), cache_ss_pkg::CACHE_INDEX_HASH, cache_ss_pkg::CACHE_WAYS);
+          for (int i = 0; i < PF_NSET; i++) begin
+            string ts = "", ws = "";
+            foreach (pf_set_tags[i][t]) ts = {ts, $sformatf(" %0h", t)};
+            for (int w = 0; w < cache_ss_pkg::CACHE_WAYS; w++) ws = {ws, $sformatf(" %0d", pf_set_way[i][w])};
+            $fdisplay(fd, "%0d %0d %0d %0d %0d%s %0d%s", i, pf_set_lk[0][i], pf_set_lk[1][i], pf_set_lk[2][i], pf_set_miss[i], ws, pf_set_tags[i].num(), ts);
+          end
+          $fclose(fd);
+        end
+      end
+      $display("PROF[%s] cewait: ar_idle=%0.2f ar_pw=%0.2f ar_ce=%0.2f ar_inv=%0.2f aw_idle=%0.2f aw_pw=%0.2f aw_ce=%0.2f aw_inv=%0.2f (CE request waiting at cache input, axis cycles/pkt: _idle = filter not accepting: credits or hazard, _pw/_ce = filter accepts a PW/PR / CE request, _inv = flush or invalidation)",
                tag, real'(pf_ce_wait[0][0])/np, real'(pf_ce_wait[0][1])/np, real'(pf_ce_wait[0][2])/np, real'(pf_ce_wait[0][3])/np,
                real'(pf_ce_wait[1][0])/np, real'(pf_ce_wait[1][1])/np, real'(pf_ce_wait[1][2])/np, real'(pf_ce_wait[1][3])/np);
     end

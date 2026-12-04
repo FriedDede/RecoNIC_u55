@@ -7,8 +7,12 @@ BUILD_DIR ?= build
 
 # vex: rv32im, no fpu. For snitch pass CORE_FLAGS="-march=rv32g -mabi=ilp32d"
 CORE_FLAGS ?= -march=rv32im_zicsr -mabi=ilp32
+CACHE_L ?= 64      # lane cache line size (RTL CACHE_BLOCK_SIZE): the index hash of the conflict reads depends on it
+CACHE_WAYS ?= 4    # lane cache associativity (RTL cache_ss_pkg::CACHE_WAYS): geometry of the conflict reads
+CACHE_SIZE_LOG2 ?= 16   # log2(RTL cache_ss_pkg::CACHE_SIZE): the frame size of the conflict reads
+CACHE_HASH ?= 1    # lane cache index hash (RTL cache_ss_pkg::CACHE_INDEX_HASH)
 FLUSH_MODE ?= 2   # 0 none (timing experiments only), 1 whole D$ invalidate, 2 single-line invalidates of the lines read
-CFLAGS   = -Os -DFLUSH_MODE=$(FLUSH_MODE) -ggdb $(CORE_FLAGS) -Wall -mcmodel=medany -I. -I../../platform
+CFLAGS   = -Os -DFLUSH_MODE=$(FLUSH_MODE) -DDPA_CACHE_IDX_LINE=$(CACHE_L) -DDPA_CACHE_WAYS=$(CACHE_WAYS) -DDPA_CACHE_SIZE_LOG2=$(CACHE_SIZE_LOG2) -DDPA_CACHE_INDEX_HASH=$(CACHE_HASH) -ggdb $(CORE_FLAGS) -Wall -mcmodel=medany -I. -I../../platform
 LDFLAGS  = -nostdlib -nostartfiles -T link.ld
 
 NAME = $(BUILD_DIR)/dpa_coh

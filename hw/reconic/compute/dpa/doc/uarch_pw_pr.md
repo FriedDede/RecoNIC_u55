@@ -55,7 +55,7 @@ Descriptor path:
 | `m_axis_tx_tuser_size` | out | 16 | length of the packet currently at the head of the TX stream (§2.6) |
 | `dbg_pkt_cnt`, `dbg_inv_cnt`, `dbg_err_cnt` | out | 3 x 32 | packets completed OK, bad/skip entries, MM2S-error or desc-B-error packets |
 
-Parameters: `RING_BASE = 'hC00` (F6/F8), `POLL_BACKOFF = 64` (F8), **`MAX_INFLIGHT = 32`** (CONFIRMED; power of two, 1..`NUM_DESCRIPTORS`/2, so a slot is `idx[$clog2(MAX_INFLIGHT)-1:0]`), **`FETCH_BURST = 8`** (ASSUMED; power of two 1..16), **`CACHE_LINE_BYTES = cache_ss_pkg::CACHE_BLOCK_SIZE`** (CONFIRMED, D18: buffer alignment unit; power of two >= 64). `HEAD_WIDTH = 7`. `ASSERT_INIT` as in rev 1 plus `MAX_INFLIGHT`/`FETCH_BURST`/`CACHE_LINE_BYTES` checks. Descriptor address `desc_addr(i) = RING_BASE | (i << 3)`. Constants: `ar_size = aw_size = 3`, `burst = INCR`, `id = 0`, `aw_len = 0`, `w_strb = 8'hFF`, `w_last = 1`, rest 0. AR: `ar_len = n-1` from `ar_len_q`. `desc_t` layout: `{addr[63:32], len[31:16], tag[15:0]}` (`desc_pkg.sv:11-15`).
+Parameters: `RING_BASE = 'hC00` (F6/F8), `NUM_DESC = desc_pkg::NUM_TX_DESC` = 128 (this section's `NUM_DESCRIPTORS` = `NUM_DESC`; the RX ring of dm_control has its own `NUM_DESC` = 256), `POLL_BACKOFF = 64` (F8), **`MAX_INFLIGHT = 32`** (CONFIRMED; power of two, 1..`NUM_DESCRIPTORS`/2, so a slot is `idx[$clog2(MAX_INFLIGHT)-1:0]`), **`FETCH_BURST = 8`** (ASSUMED; power of two 1..16), **`CACHE_LINE_BYTES = cache_ss_pkg::CACHE_BLOCK_SIZE`** (CONFIRMED, D18: buffer alignment unit; power of two >= 64). `HEAD_WIDTH = 7`. `ASSERT_INIT` as in rev 1 plus `MAX_INFLIGHT`/`FETCH_BURST`/`CACHE_LINE_BYTES` checks. Descriptor address `desc_addr(i) = RING_BASE | (i << 3)`. Constants: `ar_size = aw_size = 3`, `burst = INCR`, `id = 0`, `aw_len = 0`, `w_strb = 8'hFF`, `w_last = 1`, rest 0. AR: `ar_len = n-1` from `ar_len_q`. `desc_t` layout: `{addr[63:32], len[31:16], tag[15:0]}` (`desc_pkg.sv:11-15`).
 
 ### 2.3 Structure and pointers
 
@@ -439,7 +439,7 @@ Default config: `MAX_INFLIGHT = 32`, `FETCH_BURST = 8`, `CACHE_LINE_BYTES = 64`,
 | # | Scenario | Check |
 |---|---|---|
 | T4P.1 | RX packet, ring entry FREE (len = capacity 2048) | VALID entry's `len` == packet size (header + payload), not 2048; addr unchanged (F7, D14) |
-| T4P.2 | RING_BASE | RX ring entries read/written only at 0x800..0xBFF; TX ring at 0xC00 untouched by PW (F6, F7) |
+| T4P.2 | RING_BASE | RX ring entries read/written only at 0x400..0xBFF (rev: was 0x800..0xBFF); TX ring at 0xC00 untouched by PW (F6, F7) |
 | T4P.3 | Bad FREE RX entries: `addr % L != 0`; `addr[31] = 0`; capacity `len % L != 0`; two consecutive bad entries followed by a good one | each bad entry is written INVALID (addr/len unchanged), head advances, **the packet lands in the first good entry** (not dropped, no `OUT_OF_MEM`, `dbg_oom_cnt` unchanged), data and VALID `len` correct; a ring of only bad entries: all become INVALID, then back-off polling (no AR flood), packet delivered after the host re-arms a good entry (D18, F7) |
 | T4P.4 | Fit check: packet larger than the capacity of a **good** FREE entry; payload 0 (<= 42 B) | `OUT_OF_MEM` ACK (`dbg_oom_cnt` +1), entry stays FREE, head not advanced, no DMA command (F7) |
 | T4P.5 | No FREE entry at head, packet waiting (ring all VALID) | desc AR count over 640 cycles <= 10 (back-off 64); host frees the entry -> packet lands within one back-off period; no AR traffic while no metadata waiting (F7) |
@@ -526,3 +526,23 @@ ASSUMED:
 8. **Large-packet TX throughput** is cache-bound (~7 cycles/beat on a hit, ~107 per line on a miss, §2.8); not addressable in this block.
 
 Resolved by the user or by code reading: BUSY drop, alignment (neighbour-line invalidation hazard disappears because buffers own whole lines), bad RX entry policy, warm-reset ring state, cache burst support (burst splitter).
+
+### 3.7a Pre-write invalidation range in mode 01 (rev: collide fix)
+
+Problem found with the N-way cache (W >= 2): the pre-write invalidation (`S3_PREINV`, M1) used the post-write range, which in mode 01 starts at `hdr_line_end`, so the header line was never dropped. A dirty copy of it left by an earlier mode-11 (or CE-written) use of the buffer could be evicted by an unrelated write miss after the mem DM write landed, putting the old bytes over the new HBM data (the cache itself stayed coherent; the HBM image of the header was stale).
+
+Change (`dm_control.sv`): the pre-write range is `[addr, addr + size - 1]` for every packet that goes to memory (`preinv_needed = mem_only`, registered in stage B; `preinv_start_q <= s3_op.addr`, `preinv_end_q <= inval_end32`). The post-write range (`inval_start32`, `needs_invalidate`, the `cmpl_job_t` fields) is unchanged: mode 00/10 `[addr, end]`, mode 01 `[hdr_line_end, end]` (never the new header line), mode 11 none. Consequences:
+- Mode 01 with the line-extended header covering the packet (`size <= cache_bytes`) now has one invalidation (pre only, whole packet = header lines) instead of none; otherwise two, the first `[addr, end]`, the second `[hdr_line_end, end]`.
+- Examples (`hdr = 42`, `addr = 0x8000_0000`, L = 64): `size=300`: pre `[0x8000_0000, 0x8000_012B]`, post `[0x8000_0040, 0x8000_012B]`; `size=65`: pre `[0x8000_0000, 0x8000_0040]`, post `[0x8000_0040, 0x8000_0040]`; `size=64` or `50`: pre `[addr, addr+size-1]` only. L = 128: `size=300`: pre `[0x8000_0000, 0x8000_012B]`, post `[0x8000_0080, 0x8000_012B]`.
+- Ordering: dropping the old dirty line is safe because the buffer was re-armed (its previous packet is fully consumed); `S3_PREINV` completes before `S3_STREAM`/the DM commands, so the header write through the cache allocates a fresh line. The `S3_CMD`/`C_STS`/`C_INVALIDATE` interlock is unchanged (`C_STS` holds only when its own job invalidates, while `S3_PREINV` is active). Timing: the start register already existed; no new adder.
+- Mode 11 has no symmetric problem: it writes every byte through the cache only (no memory write to race with), a stale dirty or clean line is merged by the cache write, and the bytes outside the packet are not part of its image.
+- T4P.9-T4P.11 expectations: the post-write range is as before; the pre-write range is the whole packet; T4P.10 (`size = L`, `size = 50`) now sees one invalidation `[addr, addr+size-1]` (pre only) instead of zero.
+
+### 3.8 Ring layout rev: 256 RX / 128 TX entries (user request)
+
+The lane desc_mem window stays 4 KB: mailbox `0x000-0x07F`, job area `0x080-0x3FF` (896 B, was `0x080-0x7FF`), RX ring `0x400-0xBFF` (256 x 8 B), TX ring `0xC00-0xFFF` (128 x 8 B). Descriptor format and tag protocol unchanged.
+- `desc_pkg::NUM_DESCRIPTORS` is split into `NUM_RX_DESC = 256` and `NUM_TX_DESC = 128`. `dm_control` and `packet_reader` take `NUM_DESC` (defaults the RX / TX count; the lane passes `dpa_pkg::DESC_RX_RING_ENTRIES` / `DESC_TX_RING_ENTRIES`); all index widths are `$clog2(NUM_DESC)` (RX 8 b, TX 7 b). `PR_MAX_INFLIGHT = 32` still satisfies 2..`NUM_DESC`/2 = 64.
+- dm_control `desc_byte_addr` was `RING_BASE | idx << 3`, exact only for a ring aligned to its size; the 2 KB RX ring at 0x400 is not, so it is now `RING_BASE + (idx << 3)` (an 11-bit add of a constant). The `RingBaseAligned` assert is relaxed to `RING_BASE % 8 == 0`, plus `NUM_DESC` power of two and `RingFits`.
+- RX and TX entries no longer pair by index. The loopback firmware (descriptors_test, coherence_test) keeps an RX scan index, a TX producer index and a TX-slot -> RX-slot map: it posts the next VALID RX entry (in ring order) to the next free TX slot; when `TX[c]` becomes FREE/INVALID it re-arms the mapped RX entry. An INVALID RX entry (bad FREE entry invalidated by the PW) is re-armed directly and posts nothing, so a skipped RX entry no longer stalls the TX path (T4L.11 inverted: all packets must come out).
+- Buffers stay per RX slot: `BUF(i)` for i in 0..255, 2 KB stride from `0x8010_0000` (512 KB, up to `0x8017_FFFF`; the payload image is at `0x8001_0000`, the stack below `0x8008_0000`). Testbenches that reuse buffers (`nbuf` < 256) must limit the packets in flight to `nbuf` (up to 256 packets can be in flight now).
+

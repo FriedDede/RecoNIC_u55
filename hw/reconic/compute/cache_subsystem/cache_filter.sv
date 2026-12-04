@@ -1,175 +1,155 @@
 `timescale 1ns / 1ps
 
+// Lookup front end of the DPA lane cache (WAYS-way set associative, true LRU, one request per cycle):
+//   ARQ / AWQ (2-entry input queues) -> S0 arbiter + credit check -> tag RAMs (BRAM, read latency 2)
+//   -> S1 (read in flight) -> S2 (hit / victim / fill decision, tag write) -> S3 (push ROB, push FRQ, LRU / wbseq write).
+// Also: tag RAM reset walk, invalidation flush walk (range of pages), credits (ROB / fills / write-backs).
+// Per way and set (tag_ram[way][set]): {valid, dirty, tag[TB]}. Per set (set_ram[set]): {wbseq[SEQ_W], rank[WAYS]}:
+// wbseq = sequence number of the last write-back issued from this set (a later fill of the evicted line must wait for it),
+// rank[w] = LRU rank of way w (0 = most recently used, WAYS-1 = least recently used; always a permutation).
+// Victim: lowest invalid way, else the way of rank WAYS-1. See doc/uarch_cache_ways.md.
 module cache_filter #(
-    parameter ADDR_WIDTH = 40,
-    parameter DATA_WIDTH = 512, // Standard AXI width
-    parameter ID_WIDTH   = 4,
-    parameter OFFSET_BITS = 21,   // 2 MB cache line
-    parameter INDEX_BITS  = 13   // 16GB HBM
+    parameter int unsigned ADDR_WIDTH  = 32,
+    parameter int unsigned DATA_WIDTH  = 512,
+    parameter int unsigned ID_WIDTH    = 4,
+    parameter int unsigned OFFSET_BITS = 6,
+    parameter int unsigned INDEX_BITS  = 9,                // set index bits
+    parameter int unsigned WAYS        = 4,                // 1, 2, 4 or 8
+    parameter int unsigned CACHE_SIZE  = cache_ss_pkg::CACHE_SIZE,   // total data bytes (ways x sets x line), checked against the geometry
+    parameter int unsigned N_MSHR      = 32,
+    parameter int unsigned N_ROB       = 8,
+    localparam int unsigned L_SIZE_BITS = $clog2(DATA_WIDTH / 8),
+    localparam int unsigned L_BEAT_BITS = OFFSET_BITS - L_SIZE_BITS,
+    localparam int unsigned L_BB        = (L_BEAT_BITS < 1) ? 1 : L_BEAT_BITS,
+    localparam int unsigned L_BPL       = 1 << L_BEAT_BITS,
+    localparam int unsigned L_TB        = ADDR_WIDTH - OFFSET_BITS - INDEX_BITS,
+    localparam int unsigned L_LINE_W    = ADDR_WIDTH - OFFSET_BITS,
+    localparam int unsigned L_SEQ_W     = $clog2(N_MSHR) + 2,
+    localparam int unsigned L_WB        = $clog2(WAYS),
+    localparam int unsigned L_WAYW      = (L_WB < 1) ? 1 : L_WB,
+    localparam int unsigned L_RKW       = L_WAYW
 )(
     input  logic                    aclk,
     input  logic                    aresetn,
 
-    // ---------------------------------------------------------
-    // Read request input
-    // ---------------------------------------------------------
-
+    // ---------------- client AR / AW (children of cache_line_splitter) ----------------
     input  logic [ID_WIDTH-1:0]     s_axi_arid,
     input  logic [ADDR_WIDTH-1:0]   s_axi_araddr,
     input  logic [7:0]              s_axi_arlen,
-    input  logic [2:0]              s_axi_arsize,
-    input  logic [1:0]              s_axi_arburst,
     input  logic                    s_axi_arvalid,
     output logic                    s_axi_arready,
 
-    output logic [ID_WIDTH-1:0]     s_axi_rid,
-    output logic [DATA_WIDTH-1:0]   s_axi_rdata,
-    output logic [1:0]              s_axi_rresp,
-    output logic                    s_axi_rlast,
-    output logic                    s_axi_rvalid,
-    input  logic                    s_axi_rready,
-
-    // ---------------------------------------------------------
-    // Write request input
-    // ---------------------------------------------------------
     input  logic [ID_WIDTH-1:0]     s_axi_awid,
     input  logic [ADDR_WIDTH-1:0]   s_axi_awaddr,
     input  logic [7:0]              s_axi_awlen,
     input  logic [2:0]              s_axi_awsize,
-    input  logic [1:0]              s_axi_awburst,
     input  logic                    s_axi_awvalid,
     output logic                    s_axi_awready,
 
-    input  logic [DATA_WIDTH-1:0]   s_axi_wdata,
-    input  logic [DATA_WIDTH/8-1:0] s_axi_wstrb,
-    input  logic                    s_axi_wlast,
-    input  logic                    s_axi_wvalid,
-    output logic                    s_axi_wready,
+    // ---------------- W buffer ----------------
+    input  logic                    burst_avail,
+    input  logic                    burst_full_head,
+    output logic                    burst_pop,
 
-    output logic [ID_WIDTH-1:0]     s_axi_bid,
-    output logic [1:0]              s_axi_bresp,
-    output logic                    s_axi_bvalid,
-    input  logic                    s_axi_bready,
+    // ---------------- executor (ROB push at S3, retire pulses) ----------------
+    output logic                    rob_push_valid,
+    output logic                    rob_is_wr,
+    output logic [ID_WIDTH-1:0]     rob_id,
+    output logic [INDEX_BITS-1:0]   rob_idx,
+    output logic [L_WAYW-1:0]       rob_way,
+    output logic [L_BB-1:0]         rob_lo,
+    output logic [L_BB-1:0]         rob_hi,
+    output logic [L_BB-1:0]         rob_b_start,
+    output logic [L_BB-1:0]         rob_nb,
+    output logic                    rob_hit,
+    output logic                    rob_fill,
+    output logic                    rob_vdirty,
+    output logic [L_TB-1:0]         rob_vtag,
+    input  logic                    rob_retire,
+    input  logic                    fill_retire,
 
-    // ---------------------------------------------------------
-    // Read forward to cache
-    // ---------------------------------------------------------
-    output logic [ID_WIDTH-1:0]                     m_cache_arid,
-    output logic [(INDEX_BITS + OFFSET_BITS)-1:0]   m_cache_araddr,
-    output logic [7:0]                              m_cache_arlen,
-    output logic [2:0]                              m_cache_arsize,
-    output logic [1:0]                              m_cache_arburst,
-    output logic                                    m_cache_arvalid,
-    input  logic                                    m_cache_arready,
+    // ---------------- memory side (FRQ push, write-back sequence) ----------------
+    output logic                    frq_push_valid,
+    output logic [L_LINE_W-1:0]     frq_line,
+    output logic                    frq_wait_v,
+    output logic [L_SEQ_W-1:0]      frq_wait_seq,
+    output logic [L_SEQ_W-1:0]      wb_dec_ptr,
+    input  logic [L_SEQ_W-1:0]      wb_ack_ptr,
+    input  logic                    wb_done,
 
-
-    input   logic [ID_WIDTH-1:0]                    m_cache_rid,
-    input   logic [DATA_WIDTH-1:0]                  m_cache_rdata,
-    input   logic [1:0]                             m_cache_rresp,
-    input   logic                                   m_cache_rlast,
-    input   logic                                   m_cache_rvalid,
-    output  logic                                   m_cache_rready,
-
-    // ---------------------------------------------------------
-    // Write forward to cache
-    // ---------------------------------------------------------
-    output logic [ID_WIDTH-1:0]     m_cache_awid,
-    output logic [(INDEX_BITS + OFFSET_BITS)-1:0]   m_cache_awaddr,
-    output logic [7:0]              m_cache_awlen,
-    output logic [2:0]              m_cache_awsize,
-    output logic [1:0]              m_cache_awburst,
-    output logic                    m_cache_awvalid,
-    input  logic                    m_cache_awready,
-
-    output logic [DATA_WIDTH-1:0]   m_cache_wdata,
-    output logic [DATA_WIDTH/8-1:0] m_cache_wstrb,
-    output logic                    m_cache_wlast,
-    output logic                    m_cache_wvalid,
-    input  logic                    m_cache_wready,
-
-    input  logic [ID_WIDTH-1:0]     m_cache_bid,
-    input  logic [1:0]              m_cache_bresp,
-    input  logic                    m_cache_bvalid,
-    output logic                    m_cache_bready,
-
-
-    // ---------------------------------------------------------
-    // DMA like interface to page fetcher
-    // ---------------------------------------------------------
-
-    output  logic                    o_start_page_fetch,     
-    output  logic [ADDR_WIDTH-1:0]   o_page_addr_fetch, 
-    output  logic [ADDR_WIDTH-1:0]   o_cache_page_addr_fetch, 
-    input   logic                    i_done_fetch,      
-    input   logic                    i_idle_fetch,      
-
-
-    // ---------------------------------------------------------
-    // DMA like interface to page evicter
-    // ---------------------------------------------------------
-    output  logic                    o_start_page_evict,
-    output  logic [ADDR_WIDTH-1:0]   o_page_addr_evict,
-    output  logic [ADDR_WIDTH-1:0]   o_cache_page_addr_evict,
-    input   logic                    i_done_evict,
-    input   logic                    i_idle_evict,
-
-    // ---------------------------------------------------------
-    // Externally triggered cache invalidation
-    // ---------------------------------------------------------
-    input   logic                    invalid_valid,
-    input   logic [ADDR_WIDTH-1:0]   invalid_address_start,
-    input   logic [ADDR_WIDTH-1:0]   invalid_address_end,
-    output  logic                    invalid_done
-
+    // ---------------- externally triggered invalidation ----------------
+    input  logic                    invalid_valid,
+    input  logic [ADDR_WIDTH-1:0]   invalid_address_start,
+    input  logic [ADDR_WIDTH-1:0]   invalid_address_end,
+    output logic                    invalid_done
 );
 
     // ---------------------------------------------------------
-    // Cache Parameters & Tag RAM
+    // Geometry, types
     // ---------------------------------------------------------
-    
-    localparam TAG_BITS    = ADDR_WIDTH - OFFSET_BITS - INDEX_BITS; // 6 bits -> 40bit address
-    localparam NUM_SETS    = 1 << INDEX_BITS; // 8192 sets
+    localparam int unsigned NUM_SETS  = 1 << INDEX_BITS;
+    localparam int unsigned PAGE_BITS = L_TB + INDEX_BITS;      // {tag, index} = page number
+    localparam int unsigned L_WE_W    = 2 + L_TB;
+    localparam int unsigned L_SE_W    = L_SEQ_W + WAYS * L_RKW;
+    localparam int unsigned L_RCW     = $clog2(N_ROB + 1);
+    localparam int unsigned L_MCW     = $clog2(N_MSHR + 1);
 
-    // a page number is the address with the OFFSET_BITS byte-in-page bits
-    // dropped, i.e. the {tag, index} pair straight out of a cache_tag_t
-    localparam PAGE_BITS = TAG_BITS + INDEX_BITS;
-
-    typedef struct packed {
+    typedef struct packed {                         // way entry
         logic                valid;
         logic                dirty;
-        logic [TAG_BITS-1:0] tag;
-    } cache_tag_t;
+        logic [L_TB-1:0]     tag;
+    } we_t;
 
-    // Block RAM inference for Tags
-    (* ram_style="block" *) cache_tag_t tag_ram [NUM_SETS-1:0];
+    typedef struct packed {                         // per-set state
+        logic [L_SEQ_W-1:0]            wbseq;
+        logic [WAYS-1:0][L_RKW-1:0]    rank;        // rank[w] at [w*L_RKW +: L_RKW]
+    } se_t;
 
-    
-    logic [OFFSET_BITS-1:0] read_req_offset , write_req_offset;
-    logic [INDEX_BITS-1:0]  read_req_index , write_req_index;
-    logic [TAG_BITS-1:0]    read_req_tag , write_req_tag;
+    typedef struct packed {                         // S1 / S2 request
+        logic                  is_wr;
+        logic [ID_WIDTH-1:0]   id;
+        logic [L_TB-1:0]       tag;
+        logic [INDEX_BITS-1:0] idx;
+        logic [L_BB-1:0]       lo;
+        logic [L_BB-1:0]       hi;
+        logic                  full;                // write covers the whole line, all strobes set
+    } stage_t;
 
-    // TAG_WAIT: the tag RAM read has 2 cycles of latency (BRAM + output
-    // register): the accept cycle issues the read, TAG_WAIT absorbs the extra
-    // cycle. IDLE stays 0 (tb_dpa_lane compares r_state/w_state with 0).
-    typedef enum logic [3:0] {
-        IDLE           = 4'd0,
-        CHECK_TAG      = 4'd1,
+    typedef struct packed {                         // S3 request (after the tag decision)
+        logic                  is_wr;
+        logic [ID_WIDTH-1:0]   id;
+        logic [L_TB-1:0]       tag;
+        logic [INDEX_BITS-1:0] idx;
+        logic [L_BB-1:0]       lo;
+        logic [L_BB-1:0]       hi;
+        logic                  hit;
+        logic                  fill;
+        logic                  vdirty;
+        logic [L_TB-1:0]       vtag;
+        logic [L_SEQ_W-1:0]    k1;
+        logic [L_SEQ_W-1:0]    dec_b;
+        logic [L_WAYW-1:0]     way;                 // way hit / allocated
+        logic [WAYS-1:0]       sel;                 // one-hot of way
+        logic [WAYS-1:0][L_RKW-1:0] rank;           // ranks read at S2
+        logic [WAYS-1:0][WAYS-1:0]  lt;             // lt[i][j] = rank[i] < rank[j]
+    } s3_t;
 
-        EVICT_OLD_PAGE = 4'd2,
-        WAIT_EVICT     = 4'd3,
+    typedef struct packed {                         // AR queue entry
+        logic [ID_WIDTH-1:0]   id;
+        logic [ADDR_WIDTH-1:0] addr;
+        logic [INDEX_BITS-1:0] set;                 // hashed set, computed at the push
+        logic [L_BB-1:0]       len;
+    } arq_t;
 
-        FETCH_PAGE     = 4'd4,
-        WAIT_MEM       = 4'd5,
+    typedef struct packed {                         // AW queue entry
+        logic [ID_WIDTH-1:0]   id;
+        logic [ADDR_WIDTH-1:0] addr;
+        logic [INDEX_BITS-1:0] set;                 // hashed set, computed at the push
+        logic [L_BB-1:0]       len;
+        logic                  geom_full;           // line aligned, len == BPL-1, size == full beat
+    } awq_t;
 
-        ACCESS_CACHE   = 4'd6,
-        WAIT_CACHE     = 4'd7,
-
-        TAG_WAIT       = 4'd8
-    } state_t;
-
-    // READY stays 1 (tb_dpa_lane monitors tag_ram_state == 2'd1).
-    // FLUSH_DRAIN: empties the flush read-modify-write pipeline before
-    // invalid_done, so the last tag write has landed in the RAM.
+    // READY stays 1: the lane testbench monitors tag_ram_state == 2'd1.
     typedef enum logic [1:0] {
         RESET       = 2'd0,
         READY       = 2'd1,
@@ -177,144 +157,281 @@ module cache_filter #(
         FLUSH_DRAIN = 2'd3
     } tag_ram_state_t;
 
-    // tag ram reset fsm
+    // window test: seq k lies in [a, d) modulo 2**L_SEQ_W
+    function automatic logic f_inwin(input logic [L_SEQ_W-1:0] k, input logic [L_SEQ_W-1:0] a, input logic [L_SEQ_W-1:0] d);
+        f_inwin = (L_SEQ_W'(k - a) < L_SEQ_W'(d - a));
+    endfunction
+
+    // line offset of the beat: address bits [OFFSET_BITS-1:L_SIZE_BITS] (0 when a line is one beat)
+    function automatic logic [L_BB-1:0] f_beat(input logic [ADDR_WIDTH-1:0] addr);
+        f_beat = L_BB'((addr >> L_SIZE_BITS) & ADDR_WIDTH'(L_BPL - 1));
+    endfunction
+
+    // ---------------------------------------------------------
+    // Signals
+    // ---------------------------------------------------------
     tag_ram_state_t tag_ram_state;
     logic [INDEX_BITS-1:0] tag_ram_reset_i;
+    logic [PAGE_BITS-1:0]  flush_page, flush_page_end;
+    logic                  invalid_done_reg;
 
-    // tag ram flush (external invalidation) walk - steps through page
-    // numbers (not tag ram entries), so only the pages actually covered by
-    // [invalid_address_start, invalid_address_end] are ever visited
-    logic [PAGE_BITS-1:0] flush_page, flush_page_end;
-    logic                 invalid_done_reg;
+    logic                  prefer_w_q;
+    logic                  arq_full, arq_hv, arq_pop, awq_full, awq_hv, awq_pop;
+    arq_t                  arq_in, arq_h;
+    awq_t                  awq_in, awq_h;
+    logic [$bits(arq_t)-1:0] arq_head_raw;
+    logic [$bits(awq_t)-1:0] awq_head_raw;
+    logic [INDEX_BITS-1:0] arq_idx, awq_idx;
+    logic                  blk_ar, blk_aw, elig_ar, elig_aw, pick_w, gate, accept;
 
-    state_t r_state, r_next_state;
-    state_t w_state, w_next_state;
+    logic                  s1_v_q, s2_v_q, s3_v_q;
+    stage_t                s1_q, s2_q, s0_req;
+    s3_t                   s3_q;
 
-    // AR/AW arbitration: both FSMs would otherwise accept a request in the
-    // same cycle and run CHECK_TAG on the same tag RAM set concurrently (a
-    // write hit racing a read miss that evicts/refills the same line).
-    // Exactly one of them is granted; on a tie the one not served last wins.
-    logic ar_grant, aw_grant;   // request granted this cycle (when its FSM accepts)
-    logic prefer_w_q;           // 1: the read was served last, the write wins a tie
-
-    // update tags
-    logic r_update_tag, w_update_tag;
-    logic r_invalid_tag, w_invalid_tag;
-    logic w_tag_as_dirty;
-
-    // Registers to latch request
-    logic [ADDR_WIDTH-1:0] r_latched_addr, w_latched_addr;
-    logic                  r_latched_addr_valid, w_latched_addr_valid;
-    // burst attributes latched with the address: the slave AX channel is free
-    // to present the next request once the handshake is done
-    logic [ID_WIDTH-1:0]   r_latched_id,    w_latched_id;
-    logic [7:0]            r_latched_len,   w_latched_len;
-    logic [2:0]            r_latched_size,  w_latched_size;
-    logic [1:0]            r_latched_burst, w_latched_burst;
-
-    // Page mover issue: a mover is free when idle and no registered start is
-    // still in flight to it (o_idle drops one cycle after the start is seen)
-    logic evict_free, fetch_free;
-    logic r_evict_go, w_evict_go, r_fetch_go, w_fetch_go;
-
-    // Internal Hit/Miss signals
-    logic read_is_hit, write_is_hit;
-    cache_tag_t read_current_line, write_current_line;
-
-
-    // READ Address Decoding
-    assign read_req_offset = r_latched_addr[OFFSET_BITS -1 : 0];
-    assign read_req_index  = r_latched_addr[(OFFSET_BITS + INDEX_BITS -1) : OFFSET_BITS];
-    assign read_req_tag    = r_latched_addr[ADDR_WIDTH-1 : (OFFSET_BITS + INDEX_BITS) ];
-    // WRITE Address Decoding
-    assign write_req_offset = w_latched_addr[OFFSET_BITS -1 : 0];
-    assign write_req_index  = w_latched_addr[(OFFSET_BITS + INDEX_BITS -1) : OFFSET_BITS];
-    assign write_req_tag    = w_latched_addr[ADDR_WIDTH-1 : (OFFSET_BITS + INDEX_BITS) ];
-
-// ---------------------------------------------------------
-// TAG RAM UPDATE & RESET LOGIC
-// ---------------------------------------------------------
-    
-    // page being flushed, split into its {tag, index} pair
-    logic [TAG_BITS-1:0]   flush_tag;
-    logic [INDEX_BITS-1:0] flush_index;
-    assign {flush_tag, flush_index} = flush_page;
-
-    // Tag RAM: inferred simple dual port BRAM. One write port fed by a
-    // registered request (tag_wr_*_q: decided in cycle t, written at the end of
-    // t+1) and one read port with 2 cycles of latency (tag_rd_q = BRAM output,
-    // tag_rdata = output register). The write request is the only way into the
-    // array: reset walk, flush and the FSM tag updates all go through it.
-    logic                  tag_wr_en_q, tag_wr_en_d;
+    // tag RAMs (one per way) and the per-set RAM (wbseq, ranks); write request registered
+    (* ram_style = "block" *) logic [L_WE_W-1:0] tag_ram [WAYS][NUM_SETS];
+    (* ram_style = "block" *) logic [L_SE_W-1:0] set_ram [NUM_SETS];
+    logic                  tag_wr_en_q, tag_wr_en_d;          // some write (way RAM or set RAM) pending
+    logic [WAYS-1:0]       tag_wr_we_q, tag_wr_we_d;          // per-way write enables
+    logic                  tag_wr_rst_q, tag_wr_rst_d;        // the pending write is a reset-walk write
     logic [INDEX_BITS-1:0] tag_wr_addr_q, tag_wr_addr_d;
-    cache_tag_t            tag_wr_data_q, tag_wr_data_d;
+    logic [L_WE_W-1:0]     tag_wr_data_q, tag_wr_data_d;      // shared by all ways
     logic [INDEX_BITS-1:0] tag_rd_addr;
-    cache_tag_t            tag_rd_q, tag_rdata;
+    logic [L_WE_W-1:0]     tag_rd_q [WAYS], tag_rdata_raw [WAYS];
+    logic [L_SE_W-1:0]     set_rd_q, set_rdata_raw;
+    we_t                   te [WAYS];
+    se_t                   se;
+    logic                  set_wr_en;
+    logic [L_SE_W-1:0]     set_wr_data;
 
-    // flush read-modify-write pipeline: page read at stage 0 (FLUSHING cycle),
-    // tag_rdata at stage 2, write request decided at stage 2
+    // flush read-modify-write pipeline
     logic                  fl_v1_q, fl_v2_q;
-    logic [TAG_BITS-1:0]   fl_tag1_q, fl_tag2_q;
-    logic [INDEX_BITS-1:0] fl_idx1_q, fl_idx2_q;
-    logic                  flush_hit;
+    logic [L_TB-1:0]       fl_tag1_q, fl_tag2_q, flush_tag;
+    logic [INDEX_BITS-1:0] fl_idx1_q, fl_idx2_q, flush_index, flush_set;
+    logic [WAYS-1:0]       flush_hit_oh;
 
-    // Read address: the flush walk, else the AW or AR index (the one that
-    // fires when the FSM accepts, see ar_grant/aw_grant). Equals the index of
-    // the accepted request in the accept cycle; tag_rdata is valid 2 cycles
-    // later (the accepting FSM sits in TAG_WAIT, then CHECK_TAG).
-    always_comb begin : tag_rd_addr_mux
-        if (tag_ram_state == FLUSHING)
-            tag_rd_addr = flush_index;
-        else if (s_axi_awvalid && (!s_axi_arvalid || prefer_w_q))
-            tag_rd_addr = s_axi_awaddr[OFFSET_BITS +: INDEX_BITS];
-        else
-            tag_rd_addr = s_axi_araddr[OFFSET_BITS +: INDEX_BITS];
+    // S2 decision
+    logic                  s2_hit, s2_vdirty, s2_fill, s2_vict_inv, any_inv;
+    logic [WAYS-1:0]       s2_hit_oh, s2_sel_oh, inv_vec, inv_oh, lru_oh, vict_oh, dirty_vec;
+    logic [L_WAYW-1:0]     s2_way;
+    logic [L_TB-1:0]       s2_vtag;
+    logic                  s2_hit_dirty;
+    logic [WAYS-1:0][WAYS-1:0] s2_lt;
+    // S3 LRU update
+    logic [WAYS-1:0]       s3_inc;
+    logic [WAYS-1:0][L_RKW-1:0] s3_rank_new;
+    logic [L_SEQ_W-1:0]    s3_wbseq_new;
+    logic [L_SEQ_W-1:0]    wb_dec_ptr_q;
+
+    // credits
+    logic [L_RCW-1:0]      rob_cred_q, rob_plus;
+    logic [L_MCW-1:0]      fill_cred_q, fill_plus, wbc_cred_q, wbc_plus;
+    logic                  rob_ok_q, fill_ok_q, wbc_ok_q;
+    logic                  fill_give_s3, wbc_give_s3, drained, drained_cred;
+
+    // probes (stable names used by the testbenches)
+    logic [L_RCW-1:0]      rob_cnt;
+    logic [L_MCW-1:0]      fills_out, wb_out;
+
+    // ---------------------------------------------------------
+    // Input queues
+    // ---------------------------------------------------------
+    // hashed set of a line address (cache_ss_pkg::cache_set_hash)
+    function automatic logic [INDEX_BITS-1:0] f_set(input logic [ADDR_WIDTH-1:0] a);
+        logic [L_TB-1:0]       t;
+        logic [INDEX_BITS-1:0] i;
+        t = a[ADDR_WIDTH-1 -: L_TB];
+        i = a[OFFSET_BITS +: INDEX_BITS];
+        return INDEX_BITS'(cache_ss_pkg::cache_set_hash(32'(t), 16'(i), INDEX_BITS));
+    endfunction
+
+    assign arq_in = '{id: s_axi_arid, addr: s_axi_araddr, set: f_set(s_axi_araddr), len: L_BB'(s_axi_arlen)};
+    assign awq_in = '{id: s_axi_awid, addr: s_axi_awaddr, set: f_set(s_axi_awaddr), len: L_BB'(s_axi_awlen),
+                      geom_full: (s_axi_awaddr[OFFSET_BITS-1:0] == '0) && (s_axi_awlen == 8'(L_BPL - 1))
+                                 && (s_axi_awsize == 3'(L_SIZE_BITS))};
+
+    assign s_axi_arready = !arq_full;
+    assign s_axi_awready = !awq_full;
+
+    cache_fifo #(.WIDTH($bits(arq_t)), .DEPTH(2)) arq_fifo_inst (
+        .aclk, .aresetn,
+        .push_valid(s_axi_arvalid && s_axi_arready), .push_data(arq_in), .full(arq_full),
+        .head_valid(arq_hv), .head_data(arq_head_raw), .pop(arq_pop),
+        .count(), .count_next()
+    );
+
+    cache_fifo #(.WIDTH($bits(awq_t)), .DEPTH(2)) awq_fifo_inst (
+        .aclk, .aresetn,
+        .push_valid(s_axi_awvalid && s_axi_awready), .push_data(awq_in), .full(awq_full),
+        .head_valid(awq_hv), .head_data(awq_head_raw), .pop(awq_pop),
+        .count(), .count_next()
+    );
+
+    assign arq_h   = arq_t'(arq_head_raw);
+    assign awq_h   = awq_t'(awq_head_raw);
+    assign arq_idx = arq_h.set;
+    assign awq_idx = awq_h.set;
+
+    // ---------------------------------------------------------
+    // S0: arbitration and accept
+    // ---------------------------------------------------------
+    assign blk_ar = (s1_v_q && s1_q.idx == arq_idx) || (s2_v_q && s2_q.idx == arq_idx) || (tag_wr_en_q && tag_wr_addr_q == arq_idx);
+    assign blk_aw = (s1_v_q && s1_q.idx == awq_idx) || (s2_v_q && s2_q.idx == awq_idx) || (tag_wr_en_q && tag_wr_addr_q == awq_idx);
+
+    assign elig_ar = arq_hv && !blk_ar;
+    assign elig_aw = awq_hv && burst_avail && !blk_aw;
+    assign pick_w  = elig_aw && (!elig_ar || prefer_w_q);
+    assign gate    = (tag_ram_state == READY) && !invalid_valid && rob_ok_q && fill_ok_q && wbc_ok_q;
+    assign accept  = gate && (elig_ar || elig_aw);
+
+    assign arq_pop   = accept && !pick_w;
+    assign awq_pop   = accept && pick_w;
+    assign burst_pop = awq_pop;
+
+    always_comb begin : s0_request
+        if (pick_w) begin
+            s0_req = '{is_wr: 1'b1, id: awq_h.id, tag: awq_h.addr[ADDR_WIDTH-1 -: L_TB], idx: awq_idx,
+                       lo: f_beat(awq_h.addr), hi: f_beat(awq_h.addr) + awq_h.len,
+                       full: awq_h.geom_full && burst_full_head};
+        end else begin
+            s0_req = '{is_wr: 1'b0, id: arq_h.id, tag: arq_h.addr[ADDR_WIDTH-1 -: L_TB], idx: arq_idx,
+                       lo: f_beat(arq_h.addr), hi: f_beat(arq_h.addr) + arq_h.len,
+                       full: 1'b0};
+        end
     end
 
-    // BRAM template: write in one always_ff, read (2 stages, the second is
-    // the BRAM output register) in another; no reset on the array
+    always_ff @(posedge aclk) begin : arb_pref
+        if (!aresetn)          prefer_w_q <= 1'b0;
+        else if (accept)       prefer_w_q <= !pick_w;      // the one not served last wins a tie
+    end
+
+    // ---------------------------------------------------------
+    // Tag RAM: write request registered (decided at t, written at the end of t+1), read latency 2
+    // ---------------------------------------------------------
+    // the flush walk goes over lines {tag, index}; a line lives in set index ^ fold(tag)
+    assign {flush_tag, flush_index} = flush_page;
+    assign flush_set = INDEX_BITS'(cache_ss_pkg::cache_set_hash(32'(flush_tag), 16'(flush_index), INDEX_BITS));
+
+    always_comb begin : tag_rd_addr_mux
+        if (tag_ram_state == FLUSHING) tag_rd_addr = flush_set;
+        else if (pick_w)               tag_rd_addr = awq_idx;
+        else                           tag_rd_addr = arq_idx;
+    end
+
     always_ff @(posedge aclk) begin : tag_ram_wr
-        if (tag_wr_en_q) tag_ram[tag_wr_addr_q] <= tag_wr_data_q;
+        for (int w = 0; w < WAYS; w++) begin
+            if (tag_wr_we_q[w]) tag_ram[w][tag_wr_addr_q] <= tag_wr_data_q;
+        end
     end
 
     always_ff @(posedge aclk) begin : tag_ram_rd
-        tag_rd_q  <= tag_ram[tag_rd_addr];
-        tag_rdata <= tag_rd_q;
+        for (int w = 0; w < WAYS; w++) begin
+            tag_rd_q[w]      <= tag_ram[w][tag_rd_addr];
+            tag_rdata_raw[w] <= tag_rd_q[w];
+        end
     end
 
-    assign flush_hit = tag_rdata.valid && (tag_rdata.tag == fl_tag2_q);
+    // per-set RAM: written at the same edge as the way RAM (S3 of the lookup) or by the reset walk
+    function automatic logic [L_SE_W-1:0] f_set_init();
+        se_t r;
+        r.wbseq = '0;
+        for (int w = 0; w < WAYS; w++) r.rank[w] = L_RKW'(w);
+        return L_SE_W'(r);
+    endfunction
 
-    // Write request, priority: reset walk, flush, then the FSM updates (the
-    // two FSMs are never active together). Address and data are selected by
-    // state, only the enable depends on the hit compare.
+    assign set_wr_en   = s3_v_q || tag_wr_rst_q;
+    assign set_wr_data = tag_wr_rst_q ? f_set_init() : L_SE_W'(se_t'{wbseq: s3_wbseq_new, rank: s3_rank_new});
+
+    always_ff @(posedge aclk) begin : set_ram_wr
+        if (set_wr_en) set_ram[tag_wr_addr_q] <= set_wr_data;
+    end
+
+    always_ff @(posedge aclk) begin : set_ram_rd
+        set_rd_q      <= set_ram[tag_rd_addr];
+        set_rdata_raw <= set_rd_q;
+    end
+
+    always_comb begin : unpack_rdata
+        for (int w = 0; w < WAYS; w++) te[w] = we_t'(tag_rdata_raw[w]);
+        se = se_t'(set_rdata_raw);
+    end
+
+    // one-hot to index
+    function automatic logic [L_WAYW-1:0] f_enc(input logic [WAYS-1:0] oh);
+        logic [L_WAYW-1:0] r;
+        r = '0;
+        for (int w = 0; w < WAYS; w++) if (oh[w]) r = r | L_WAYW'(w);
+        return r;
+    endfunction
+
+    // flush: ways whose valid entry holds the page tag
+    always_comb begin : flush_match
+        for (int w = 0; w < WAYS; w++) flush_hit_oh[w] = te[w].valid && (te[w].tag == fl_tag2_q);
+    end
+
+    // S2 decision: hit way, else victim (lowest invalid way, else LRU way)
+    always_comb begin : s2_decide
+        s2_vtag = '0;
+        for (int w = 0; w < WAYS; w++) begin
+            s2_hit_oh[w] = te[w].valid && (te[w].tag == s2_q.tag);
+            inv_vec[w]   = !te[w].valid;
+            dirty_vec[w] = te[w].dirty;
+            lru_oh[w]    = (se.rank[w] == L_RKW'(WAYS - 1));
+        end
+        any_inv  = |inv_vec;
+        inv_oh   = inv_vec & (~inv_vec + WAYS'(1));              // lowest set bit
+        vict_oh  = any_inv ? inv_oh : lru_oh;
+        for (int w = 0; w < WAYS; w++) if (vict_oh[w]) s2_vtag = s2_vtag | te[w].tag;
+        s2_hit       = |s2_hit_oh;
+        s2_sel_oh    = s2_hit ? s2_hit_oh : vict_oh;
+        s2_way       = f_enc(s2_sel_oh);
+        s2_vict_inv  = !s2_hit && any_inv;
+        s2_vdirty    = !s2_hit && !any_inv && |(lru_oh & dirty_vec);
+        s2_fill      = !s2_hit && !(s2_q.is_wr && s2_q.full);
+        s2_hit_dirty = |(s2_hit_oh & dirty_vec);
+        for (int i = 0; i < WAYS; i++) begin
+            for (int j = 0; j < WAYS; j++) s2_lt[i][j] = (i != j) && (se.rank[i] < se.rank[j]);
+        end
+    end
+
+    // S3: LRU / wbseq update (the selected way becomes MRU; the ways that were more recent age by one)
+    always_comb begin : s3_lru
+        for (int i = 0; i < WAYS; i++) begin
+            s3_inc[i]      = |(s3_q.sel & s3_q.lt[i]);
+            s3_rank_new[i] = s3_q.sel[i] ? L_RKW'(0) : (s3_q.rank[i] + L_RKW'(s3_inc[i]));
+        end
+        s3_wbseq_new = s3_q.vdirty ? s3_q.dec_b : s3_q.k1;
+    end
+
+    // write request priority: reset walk, flush, lookup (never active together)
     always_comb begin : tag_wr_req
-        tag_wr_addr_d = (w_state != IDLE) ? write_req_index : read_req_index;
-        // CHECK_TAG miss: clear valid only, keep dirty and tag (eviction address)
-        tag_wr_data_d = cache_tag_t'({1'b0, tag_rdata.dirty, tag_rdata.tag});
+        tag_wr_addr_d = s2_q.idx;
+        tag_wr_data_d = we_t'{valid: 1'b1, dirty: s2_q.is_wr | s2_hit_dirty, tag: s2_q.tag};
+        tag_wr_we_d   = s2_v_q ? s2_sel_oh : '0;
         if (tag_ram_state == RESET) begin
             tag_wr_addr_d = tag_ram_reset_i;
             tag_wr_data_d = '0;
+            tag_wr_we_d   = '1;
         end else if (fl_v2_q) begin
-            // flush: clear valid and dirty (invalidation drops the line: no later write-back)
+            // flush: clear valid and dirty of the matching way (invalidation drops the line: no later write-back)
             tag_wr_addr_d = fl_idx2_q;
-            tag_wr_data_d = cache_tag_t'({1'b0, 1'b0, tag_rdata.tag});
-        end else if (r_state == WAIT_MEM) begin
-            tag_wr_data_d = cache_tag_t'({1'b1, 1'b0, read_req_tag});
-        end else if (w_state == WAIT_MEM) begin
-            tag_wr_data_d = cache_tag_t'({1'b1, 1'b0, write_req_tag});
-        end else if (w_state == ACCESS_CACHE) begin
-            // dirty update: entry is {valid, write_req_tag} here, write the full word
-            tag_wr_data_d = cache_tag_t'({1'b1, 1'b1, write_req_tag});
+            tag_wr_data_d = we_t'{valid: 1'b0, dirty: 1'b0, tag: fl_tag2_q};
+            tag_wr_we_d   = flush_hit_oh;
         end
-
-        tag_wr_en_d = (tag_ram_state == RESET) || (fl_v2_q && flush_hit) ||
-                      r_invalid_tag || r_update_tag ||
-                      w_invalid_tag || w_update_tag || w_tag_as_dirty;
+        tag_wr_en_d  = (tag_ram_state == RESET) || (fl_v2_q && |flush_hit_oh) || s2_v_q;
+        tag_wr_rst_d = (tag_ram_state == RESET);
     end
 
     always_ff @(posedge aclk) begin : tag_wr_req_en_reg
-        if (!aresetn) tag_wr_en_q <= 1'b0;
-        else          tag_wr_en_q <= tag_wr_en_d;
+        if (!aresetn) begin
+            tag_wr_en_q  <= 1'b0;
+            tag_wr_we_q  <= '0;
+            tag_wr_rst_q <= 1'b0;
+        end else begin
+            tag_wr_en_q  <= tag_wr_en_d;
+            tag_wr_we_q  <= tag_wr_we_d;
+            tag_wr_rst_q <= tag_wr_rst_d;
+        end
     end
 
     always_ff @(posedge aclk) begin : tag_wr_req_reg
@@ -322,6 +439,7 @@ module cache_filter #(
         tag_wr_data_q <= tag_wr_data_d;
     end
 
+    // flush read-modify-write pipeline: page read at stage 0 (FLUSHING cycle), tag at stage 2
     always_ff @(posedge aclk) begin : flush_pipe_v
         if (!aresetn) begin
             fl_v1_q <= 1'b0;
@@ -334,561 +452,206 @@ module cache_filter #(
 
     always_ff @(posedge aclk) begin : flush_pipe_d
         fl_tag1_q <= flush_tag;
-        fl_idx1_q <= flush_index;
+        fl_idx1_q <= flush_set;
         fl_tag2_q <= fl_tag1_q;
         fl_idx2_q <= fl_idx1_q;
     end
 
-    // Tag RAM control: reset walk, external invalidation (flush) walk
+    // ---------------------------------------------------------
+    // Reset walk / invalidation walk
+    // ---------------------------------------------------------
+    assign drained_cred = (rob_cred_q == L_RCW'(N_ROB)) && (fill_cred_q == L_MCW'(N_MSHR)) && (wbc_cred_q == L_MCW'(N_MSHR));
+    assign drained      = drained_cred && !tag_wr_en_q;
+
     always_ff @(posedge aclk) begin : tag_update_logic
         if (!aresetn) begin
             tag_ram_state    <= RESET;
             tag_ram_reset_i  <= '0;
             flush_page       <= '0;
-            invalid_done_reg <= 0;
+            invalid_done_reg <= 1'b0;
         end else begin
-            // invalid_done pulses for exactly one cycle - see FLUSHING below
-            invalid_done_reg <= 0;
+            invalid_done_reg <= 1'b0;                  // invalid_done pulses for exactly one cycle
 
             case (tag_ram_state)
                 RESET: begin
-                    if (tag_ram_reset_i == NUM_SETS - 1) begin
-                        tag_ram_state <= READY;
-                    end else begin
-                        tag_ram_reset_i <= tag_ram_reset_i + 1;
-                    end
+                    if (tag_ram_reset_i == INDEX_BITS'(NUM_SETS - 1)) tag_ram_state <= READY;
+                    else                                              tag_ram_reset_i <= tag_ram_reset_i + INDEX_BITS'(1);
                 end
                 READY: begin
-                    // Externally triggered invalidation. r_state/w_state are
-                    // already held in IDLE (new AR/AW are blocked below
-                    // whenever invalid_valid is asserted), so no in-flight
-                    // r_update_tag/w_update_tag write is ever lost by
-                    // tag_ram_state leaving READY. !invalid_done_reg: the
-                    // requester only drops invalid_valid the cycle after it
-                    // sees invalid_done, so don't re-trigger on that cycle.
-                    if (invalid_valid && !invalid_done_reg && r_state == IDLE && w_state == IDLE) begin
-                        logic [PAGE_BITS-1:0] start_page, end_page;
-                        start_page = invalid_address_start[ADDR_WIDTH-1 -: PAGE_BITS];
-                        end_page   = invalid_address_end[ADDR_WIDTH-1 -: PAGE_BITS];
-
-                        if (start_page <= end_page) begin
-                            flush_page     <= start_page;
-                            flush_page_end <= end_page;
+                    // start only when nothing is in flight; !invalid_done_reg: the requester drops invalid_valid
+                    // the cycle after it sees invalid_done
+                    if (invalid_valid && !invalid_done_reg && drained) begin
+                        if (invalid_address_start[ADDR_WIDTH-1 -: PAGE_BITS] <= invalid_address_end[ADDR_WIDTH-1 -: PAGE_BITS]) begin
+                            flush_page     <= invalid_address_start[ADDR_WIDTH-1 -: PAGE_BITS];
+                            flush_page_end <= invalid_address_end[ADDR_WIDTH-1 -: PAGE_BITS];
                             tag_ram_state  <= FLUSHING;
                         end else begin
-                            // malformed range (start after end) - nothing to
-                            // invalidate, just ack so the requester unblocks
-                            invalid_done_reg <= 1;
+                            invalid_done_reg <= 1'b1;  // malformed range: nothing to invalidate, just ack
                         end
                     end
                 end
-
                 FLUSHING: begin
-                    // Step through page numbers (the {tag, index} pair) in
-                    // [invalid_address_start, invalid_address_end] instead of
-                    // every tag ram entry, so a narrow range finishes fast.
-                    // The last page goes to FLUSH_DRAIN: invalid_done only
-                    // after its read-modify-write has left the pipeline.
-                    if (flush_page == flush_page_end) begin
-                        tag_ram_state <= FLUSH_DRAIN;
-                    end else begin
-                        flush_page <= flush_page + 1;
-                    end
+                    if (flush_page == flush_page_end) tag_ram_state <= FLUSH_DRAIN;
+                    else                              flush_page    <= flush_page + PAGE_BITS'(1);
                 end
-
                 FLUSH_DRAIN: begin
                     if (!fl_v1_q && !fl_v2_q) begin
                         tag_ram_state    <= READY;
-                        invalid_done_reg <= 1;
+                        invalid_done_reg <= 1'b1;
                     end
                 end
-
-                default: begin
-
-                end
+                default: ;
             endcase
         end
     end
 
     assign invalid_done = invalid_done_reg;
 
-// ------------------------------------------------------------------------------------------------------------------
-// READ CACHE
-// ------------------------------------------------------------------------------------------------------------------
-    
-    always_ff @(posedge aclk or negedge aresetn) begin : read_address_reg
+    // ---------------------------------------------------------
+    // S1 / S2 / S3 pipeline registers
+    // ---------------------------------------------------------
+    always_ff @(posedge aclk) begin : stage_valid
         if (!aresetn) begin
-            r_state <= IDLE;
-            r_latched_addr_valid <= 0;
-            r_latched_addr       <= '0;
-            r_latched_id         <= '0;
-            r_latched_len        <= '0;
-            r_latched_size       <= '0;
-            r_latched_burst      <= '0;
-            // Resetting RAM usually requires loop or specialized reset, 
-            // omitted here for synthesis efficiency (assume INVALID on startup)
+            s1_v_q <= 1'b0;
+            s2_v_q <= 1'b0;
+            s3_v_q <= 1'b0;
         end else begin
-            r_state <= r_next_state;
-            
-            // Latch Address on handshake
-            if (s_axi_arvalid && s_axi_arready) begin
-                r_latched_addr  <= s_axi_araddr;
-                r_latched_id    <= s_axi_arid;
-                r_latched_len   <= s_axi_arlen;
-                r_latched_size  <= s_axi_arsize;
-                r_latched_burst <= s_axi_arburst;
-                r_latched_addr_valid <= 1;
-            end
-            
-            // Clear latch when transaction done
-            if (s_axi_rlast && s_axi_rvalid && s_axi_rready) begin
-                r_latched_addr_valid <= 0;
-            end
+            s1_v_q <= accept;
+            s2_v_q <= s1_v_q;
+            s3_v_q <= s2_v_q;
         end
-    end : read_address_reg
-
-    // The tag RAM read of the accepted request is in tag_rdata in CHECK_TAG;
-    // keep the line for the eviction address of the page mover
-    always_ff @(posedge aclk) begin : r_tag_read
-        if (!aresetn) read_current_line <= '0;
-        else if (r_state == CHECK_TAG) read_current_line <= tag_rdata;
     end
 
-    // Hit Detection read (valid in CHECK_TAG)
-    always_comb begin : r_tag_is_hit
-        read_is_hit = (tag_rdata.valid && (tag_rdata.tag == read_req_tag));
+    always_ff @(posedge aclk) begin : stage_data
+        s1_q <= s0_req;
+        s2_q <= s1_q;
+        s3_q <= '{is_wr: s2_q.is_wr, id: s2_q.id, tag: s2_q.tag, idx: s2_q.idx, lo: s2_q.lo, hi: s2_q.hi,
+                  hit: s2_hit, fill: s2_fill, vdirty: s2_vdirty, vtag: s2_vtag, k1: se.wbseq, dec_b: wb_dec_ptr_q,
+                  way: s2_way, sel: s2_sel_oh, rank: se.rank, lt: s2_lt};
     end
 
-    assign ar_grant = !s_axi_awvalid || !prefer_w_q;
-    assign aw_grant = !s_axi_arvalid ||  prefer_w_q;
-
-    always_ff @(posedge aclk or negedge aresetn) begin : req_arb
-        if (!aresetn) prefer_w_q <= 1'b0;
-        else if (s_axi_arvalid && s_axi_arready) prefer_w_q <= 1'b1;
-        else if (s_axi_awvalid && s_axi_awready) prefer_w_q <= 1'b0;
+    always_ff @(posedge aclk) begin : wb_dec_reg
+        if (!aresetn)                     wb_dec_ptr_q <= '0;
+        else if (s2_v_q && s2_vdirty)     wb_dec_ptr_q <= wb_dec_ptr_q + L_SEQ_W'(1);
     end
 
-    // read fsm
-    always_comb begin : read_cache_fsm
-        r_next_state = r_state;
-        s_axi_arready = 0;
-        r_invalid_tag = 0;
-        r_update_tag = 0;
+    assign wb_dec_ptr = wb_dec_ptr_q;
 
-        case (r_state)
+    // ---------------------------------------------------------
+    // S3: ROB / FRQ push
+    // ---------------------------------------------------------
+    assign rob_push_valid = s3_v_q;
+    assign rob_is_wr      = s3_q.is_wr;
+    assign rob_id         = s3_q.id;
+    assign rob_idx        = s3_q.idx;
+    assign rob_way        = s3_q.way;
+    assign rob_lo         = s3_q.lo;
+    assign rob_hi         = s3_q.hi;
+    assign rob_b_start    = s3_q.hit ? s3_q.lo : '0;
+    assign rob_nb         = s3_q.hit ? (s3_q.hi - s3_q.lo) : L_BB'(L_BPL - 1);
+    assign rob_hit        = s3_q.hit;
+    assign rob_fill       = s3_q.fill;
+    assign rob_vdirty     = s3_q.vdirty;
+    assign rob_vtag       = s3_q.vtag;
 
-            // TODO: possible to combine IDLE and CHECK_TAG
-            
-            IDLE: begin
-                // !invalid_valid also blocks accepting a new AR the very
-                // cycle a flush is requested, closing the race against the
-                // tag_ram_state READY->FLUSHING transition below.
-                // !tag_wr_en_q: a tag write is still pending (only the first
-                // READY cycle after the reset walk); the lookup would miss it.
-                if (w_state == IDLE && tag_ram_state == READY && !invalid_valid && ar_grant && !tag_wr_en_q) begin
-                    s_axi_arready = 1; // Ready to accept new address
-                    if (s_axi_arvalid) begin
-                        r_next_state = TAG_WAIT;
-                    end else begin
-                        r_next_state = IDLE;
-                    end
-                end
-            end
+    assign frq_push_valid = s3_v_q && s3_q.fill;
+    // line address = {tag, set ^ fold(tag)} (s3_q.idx is the hashed set)
+    assign frq_line       = {s3_q.tag, INDEX_BITS'(cache_ss_pkg::cache_idx_unhash(32'(s3_q.tag), 16'(s3_q.idx), INDEX_BITS))};
+    assign frq_wait_v     = f_inwin(s3_q.k1, wb_ack_ptr, s3_q.dec_b);
+    assign frq_wait_seq   = s3_q.k1;
 
-            TAG_WAIT: begin
-                // tag RAM read in flight (2 cycle latency)
-                r_next_state = CHECK_TAG;
-            end
+    // ---------------------------------------------------------
+    // Credits (reset to max, *_ok_q registered)
+    //   rob:  taken at S0, back when the executor retires the entry
+    //   fill: taken at S0, back at S3 if no fill is needed, else when the executor consumes the fill entry
+    //   wbc:  taken at S0, back at S3 if no write-back is needed, else on the write-back's B
+    // ---------------------------------------------------------
+    assign fill_give_s3 = s3_v_q && !s3_q.fill;
+    assign wbc_give_s3  = s3_v_q && !s3_q.vdirty;
 
-            CHECK_TAG: begin
-                // tag_rdata holds the tag RAM entry of the request
-                if (read_is_hit) r_next_state = ACCESS_CACHE;
-                else  begin
-                    r_invalid_tag = 1;
-                    if (tag_rdata.dirty) begin
-                        r_next_state = EVICT_OLD_PAGE;
-                    end else begin
-                        r_next_state = FETCH_PAGE;
-                    end
-                end      
-            end
+    assign rob_plus  = rob_cred_q  + L_RCW'(rob_retire);
+    assign fill_plus = fill_cred_q + L_MCW'(fill_give_s3) + L_MCW'(fill_retire);
+    assign wbc_plus  = wbc_cred_q  + L_MCW'(wbc_give_s3)  + L_MCW'(wb_done);
 
-            EVICT_OLD_PAGE : begin
-                if (r_evict_go)
-                    r_next_state = WAIT_EVICT;
-            end
-
-            WAIT_EVICT: begin
-                if (i_done_evict)
-                    r_next_state = FETCH_PAGE;
-            end      
-
-            FETCH_PAGE: begin
-                // fecth a new page in cache
-                if (r_fetch_go)
-                    r_next_state = WAIT_MEM;
-            end
-
-            WAIT_MEM: begin
-                if (i_done_fetch) begin
-                    r_update_tag = 1;
-                    r_next_state = ACCESS_CACHE;
-                end
-            end
-
-            ACCESS_CACHE: begin
-                // Wait for cache ar ready
-                if (m_cache_arready)
-                    r_next_state = WAIT_CACHE;
-            end
-
-            WAIT_CACHE: begin
-                // Wait for Cache Master to finish transaction
-                if (m_cache_rlast && m_cache_rvalid && m_cache_rready)
-                    r_next_state = IDLE;
-            end
-
-            default: begin
-                r_next_state = IDLE;
-            end
-
-        endcase
-    end
-
-// ------------------------------------------------------------------------------------------------------------------
-// WRITE CACHE
-// ------------------------------------------------------------------------------------------------------------------
-    
-    always_ff @(posedge aclk or negedge aresetn) begin : write_address_reg
+    always_ff @(posedge aclk) begin : credits
         if (!aresetn) begin
-            w_state <= IDLE;
-            w_latched_addr_valid <= 0;
-            w_latched_addr <= '0;
-            w_latched_id    <= '0;
-            w_latched_len   <= '0;
-            w_latched_size  <= '0;
-            w_latched_burst <= '0;
-            // Resetting RAM usually requires loop or specialized reset, 
-            // omitted here for synthesis efficiency (assume INVALID on startup)
+            rob_cred_q  <= L_RCW'(N_ROB);
+            fill_cred_q <= L_MCW'(N_MSHR);
+            wbc_cred_q  <= L_MCW'(N_MSHR);
+            rob_ok_q    <= 1'b1;
+            fill_ok_q   <= 1'b1;
+            wbc_ok_q    <= 1'b1;
         end else begin
-            w_state <= w_next_state;
-            
-            // Latch Address on handshake
-            if (s_axi_awvalid && s_axi_awready) begin
-                w_latched_addr  <= s_axi_awaddr;
-                w_latched_id    <= s_axi_awid;
-                w_latched_len   <= s_axi_awlen;
-                w_latched_size  <= s_axi_awsize;
-                w_latched_burst <= s_axi_awburst;
-                w_latched_addr_valid <= 1;
-            end
-            
-            // Clear latch when transaction done
-            if (s_axi_wlast && s_axi_wvalid && s_axi_wready) begin
-                w_latched_addr_valid <= 0;
-            end
+            rob_cred_q  <= rob_plus  - L_RCW'(accept);
+            fill_cred_q <= fill_plus - L_MCW'(accept);
+            wbc_cred_q  <= wbc_plus  - L_MCW'(accept);
+            rob_ok_q    <= accept ? (rob_plus  >= L_RCW'(2)) : (rob_plus  >= L_RCW'(1));
+            fill_ok_q   <= accept ? (fill_plus >= L_MCW'(2)) : (fill_plus >= L_MCW'(1));
+            wbc_ok_q    <= accept ? (wbc_plus  >= L_MCW'(2)) : (wbc_plus  >= L_MCW'(1));
         end
-    end : write_address_reg
-
-    always_ff @(posedge aclk) begin : w_tag_read
-        if (!aresetn) write_current_line <= '0;
-        else if (w_state == CHECK_TAG) write_current_line <= tag_rdata;
     end
 
-    // Hit Detection write (valid in CHECK_TAG)
-    always_comb begin : w_tag_is_hit
-        write_is_hit = (tag_rdata.valid && (tag_rdata.tag == write_req_tag));
-    end
-
-    // write fsm
-    always_comb begin : write_cache_fsm
-        w_next_state = w_state;
-        s_axi_awready = 0;
-        w_invalid_tag = 0;
-        w_update_tag = 0;
-        w_tag_as_dirty = 0;
-
-        case (w_state)
-            IDLE: begin
-                // see matching comment in the read fsm's IDLE state
-                if (r_state == IDLE && tag_ram_state == READY && !invalid_valid && aw_grant && !tag_wr_en_q) begin
-                    // Ready to accept new aw address
-                    s_axi_awready = 1;
-                    if (s_axi_awvalid) begin
-                        w_next_state = TAG_WAIT;
-                    end else begin
-                        w_next_state = IDLE;
-                    end
-                end
-            end
-
-            TAG_WAIT: begin
-                // tag RAM read in flight (2 cycle latency)
-                w_next_state = CHECK_TAG;
-            end
-
-            CHECK_TAG: begin
-                // tag_rdata holds the tag RAM entry of the request
-                if (write_is_hit) w_next_state = ACCESS_CACHE;
-                else  begin
-                    w_invalid_tag = 1;
-                    if (tag_rdata.dirty) begin
-                        w_next_state = EVICT_OLD_PAGE;
-                    end else begin
-                        w_next_state = FETCH_PAGE;
-                    end
-                end      
-            end
-
-            EVICT_OLD_PAGE : begin
-                // Stall if Read FSM is currently evicting
-                if (w_evict_go)
-                    w_next_state = WAIT_EVICT;
-                else
-                    w_next_state = EVICT_OLD_PAGE;
-            end
-        
-            WAIT_EVICT: begin
-                if (i_done_evict)
-                    w_next_state = FETCH_PAGE;
-            end 
-
-            FETCH_PAGE: begin
-                // Stall if Read FSM is currently fetching
-                if (w_fetch_go)
-                    w_next_state = WAIT_MEM;
-                else 
-                    w_next_state = FETCH_PAGE;
-            end
-
-            WAIT_MEM: begin
-                w_update_tag = 1;
-                if (i_done_fetch)
-                    w_next_state = ACCESS_CACHE;
-            end
-
-            ACCESS_CACHE: begin
-                // Wait for cache aw ready
-                if (m_cache_awready) begin
-                    w_tag_as_dirty = 1;
-                    w_next_state = WAIT_CACHE;
-                end
-            end
-
-            WAIT_CACHE: begin
-                // Wait for Cache Master to finish transaction
-                if (m_cache_bvalid && s_axi_bready)
-                    w_next_state = IDLE;
-            end
-
-            default: begin
-                w_next_state = IDLE;
-            end
-
-        endcase
-    end
-
-// ------------------------------------------------------------------------------------------------------------------
-// PAGE MOVER
-// ------------------------------------------------------------------------------------------------------------------
-
-    // always start data movement form the base of the target page
-    localparam [ADDR_WIDTH-1:0] PAGE_MASK = { {(ADDR_WIDTH-OFFSET_BITS){1'b1}}, {OFFSET_BITS{1'b0}} };
-
-    assign evict_free = i_idle_evict && !o_start_page_evict;
-    assign fetch_free = i_idle_fetch && !o_start_page_fetch;
-
-    // read has precedence in page moving operations
-    assign r_evict_go = (r_state == EVICT_OLD_PAGE) && evict_free;
-    assign w_evict_go = (w_state == EVICT_OLD_PAGE) && evict_free &&
-                        r_state != EVICT_OLD_PAGE && r_state != WAIT_EVICT;
-    assign r_fetch_go = (r_state == FETCH_PAGE) && fetch_free;
-    assign w_fetch_go = (w_state == FETCH_PAGE) && fetch_free &&
-                        r_state != FETCH_PAGE && r_state != WAIT_MEM;
-
-    // Registered page mover requests: start is a one-cycle pulse issued as
-    // the FSM moves to WAIT_EVICT / WAIT_MEM, addresses are held after it
-    always_ff @(posedge aclk or negedge aresetn) begin : page_mover_req
-        if (!aresetn) begin
-            o_start_page_evict      <= 0;
-            o_start_page_fetch      <= 0;
-            o_page_addr_evict       <= '0;
-            o_page_addr_fetch       <= '0;
-            o_cache_page_addr_evict <= '0;
-            o_cache_page_addr_fetch <= '0;
-        end else begin
-            o_start_page_evict <= r_evict_go || w_evict_go;
-            o_start_page_fetch <= r_fetch_go || w_fetch_go;
-
-            if (r_evict_go) begin
-                // retrieve memory location of cached page from tag memory
-                o_page_addr_evict       <= {read_current_line.tag, read_req_index, {OFFSET_BITS{1'b0}}};
-                o_cache_page_addr_evict <= '0;
-                o_cache_page_addr_evict[OFFSET_BITS +: INDEX_BITS] <= read_req_index;
-            end else if (w_evict_go) begin
-                o_page_addr_evict       <= {write_current_line.tag, write_req_index, {OFFSET_BITS{1'b0}}};
-                o_cache_page_addr_evict <= '0;
-                o_cache_page_addr_evict[OFFSET_BITS +: INDEX_BITS] <= write_req_index;
-            end
-
-            if (r_fetch_go) begin
-                o_page_addr_fetch       <= r_latched_addr & PAGE_MASK;
-                o_cache_page_addr_fetch <= '0;
-                o_cache_page_addr_fetch[OFFSET_BITS +: INDEX_BITS] <= read_req_index;
-            end else if (w_fetch_go) begin
-                o_page_addr_fetch       <= w_latched_addr & PAGE_MASK;
-                o_cache_page_addr_fetch <= '0;
-                o_cache_page_addr_fetch[OFFSET_BITS +: INDEX_BITS] <= write_req_index;
-            end
-        end
-    end : page_mover_req
-
-// ------------------------------------------------------------------------------------------------------------------
-// Data Path Routing
-// ------------------------------------------------------------------------------------------------------------------
-    
-// Read Data Path MUX (Return data to Slave)
-    always_comb begin
-    
-        // READ
-        // AR
-        m_cache_araddr[0 +: OFFSET_BITS]          = read_req_offset;
-        m_cache_araddr[OFFSET_BITS +: INDEX_BITS] = read_req_index ;
-        m_cache_arvalid = 0;
-        m_cache_arid    = r_latched_id;
-        m_cache_arlen   = r_latched_len;
-        m_cache_arsize  = r_latched_size;
-        m_cache_arburst = r_latched_burst;
-        // R
-        m_cache_rready  = 0;
-        s_axi_rdata     = m_cache_rdata;
-        s_axi_rvalid    = 0;
-        s_axi_rlast     = m_cache_rlast;
-        s_axi_rid       = m_cache_rid;
-        s_axi_rresp     = m_cache_rresp; 
-        
-        if (r_state == ACCESS_CACHE) begin
-            // AR
-            m_cache_arvalid = r_latched_addr_valid;   
-        end else if (r_state == WAIT_CACHE) begin
-            // R
-            s_axi_rvalid = m_cache_rvalid;
-            m_cache_rready = s_axi_rready;
-        end 
-    
-        // WRITE
-        // AW
-        m_cache_awaddr[0 +: OFFSET_BITS]          = write_req_offset;
-        m_cache_awaddr[OFFSET_BITS +: INDEX_BITS] = write_req_index ;
-        m_cache_awvalid = 0;
-        m_cache_awid    = w_latched_id;
-        m_cache_awlen   = w_latched_len;
-        m_cache_awsize  = w_latched_size;
-        m_cache_awburst = w_latched_burst;
-        // W
-        m_cache_wdata = s_axi_wdata;
-        m_cache_wstrb = s_axi_wstrb;
-        m_cache_wlast = s_axi_wlast;
-        m_cache_wvalid = 0;
-        s_axi_wready   = 0;
-        // B
-        s_axi_bid  = m_cache_bid;
-        s_axi_bresp  = m_cache_bresp;
-        m_cache_bready = 0;
-        s_axi_bvalid   = 0;
-            
-        if (w_state == ACCESS_CACHE) begin
-            // AW
-            m_cache_awvalid = w_latched_addr_valid;
-            // W is forwarded alongside AW: AXI forbids waiting for AWREADY
-            // before asserting WVALID (and axi_to_mem in cache_bram only
-            // accepts AW together with the first W beat)
-            s_axi_wready   = m_cache_wready;
-            m_cache_wvalid = s_axi_wvalid;
-
-        end else if (w_state == WAIT_CACHE) begin
-            // W
-            s_axi_wready = m_cache_wready;
-            m_cache_wvalid = s_axi_wvalid;
-            // B
-            s_axi_bvalid = m_cache_bvalid;
-            m_cache_bready = s_axi_bready;
-        end
-    
-    end
+    assign rob_cnt   = L_RCW'(N_ROB)  - rob_cred_q;
+    assign fills_out = L_MCW'(N_MSHR) - fill_cred_q;
+    assign wb_out    = L_MCW'(N_MSHR) - wbc_cred_q;
 
 `ifndef SYNTHESIS
-// ------------------------------------------------------------------------------------------------------------------
-// Simulation-only checks
-// ------------------------------------------------------------------------------------------------------------------
-
     initial begin
-        // flush read-modify-write: same index again after >= 4 pages (the write lands 3 cycles after the read)
-        assert (NUM_SETS >= 4) else $error("cache_filter: NUM_SETS=%0d < 4 breaks the flush pipeline", NUM_SETS);
+        assert (WAYS == 1 || WAYS == 2 || WAYS == 4 || WAYS == 8) else $fatal(1, "cache_filter: WAYS=%0d must be 1, 2, 4 or 8", WAYS);
+        // flush read-modify-write: pages that hash to the same set within 3 cycles (the write lands 3 cycles after the read) are
+        // safe because they carry different tags: each one matches (and writes) only its own way, or none; one set is enough
+        assert (NUM_SETS >= 2) else $fatal(1, "cache_filter: NUM_SETS=%0d < 2", NUM_SETS);
+        assert ((1 << (L_WB + INDEX_BITS + L_BEAT_BITS)) * (DATA_WIDTH / 8) == CACHE_SIZE)
+            else $fatal(1, "cache_filter: ways x sets x line = %0d bytes != CACHE_SIZE (%0d)",
+                        (1 << (L_WB + INDEX_BITS + L_BEAT_BITS)) * (DATA_WIDTH / 8), CACHE_SIZE);
+        assert (INDEX_BITS <= cache_ss_pkg::CACHE_MAX_IB)
+            else $fatal(1, "cache_filter: INDEX_BITS=%0d > cache_ss_pkg::CACHE_MAX_IB=%0d (hash functions)", INDEX_BITS, cache_ss_pkg::CACHE_MAX_IB);
+        assert (L_TB <= 32) else $fatal(1, "cache_filter: tag width %0d > 32 (hash functions take a 32-bit tag)", L_TB);
     end
 
-    // Shadow tag array with the previous immediate-write semantics (tag
-    // update visible the cycle after the FSM/flush decision, flush compare in
-    // place). tag_rdata must equal the shadow entry when the FSM looks at it.
-    cache_tag_t sh_ram [NUM_SETS-1:0];
-
-    always @(posedge aclk) begin : shadow_tag_ram
-        case (tag_ram_state)
-            RESET: begin
-                sh_ram[tag_ram_reset_i] <= '0;
-            end
-            READY: begin
-                if (r_invalid_tag) sh_ram[read_req_index].valid <= 0;
-                if (r_update_tag) begin
-                    sh_ram[read_req_index].tag   <= read_req_tag;
-                    sh_ram[read_req_index].valid <= 1;
-                    sh_ram[read_req_index].dirty <= 0;
-                end
-                if (w_invalid_tag) sh_ram[write_req_index].valid <= 0;
-                if (w_update_tag) begin
-                    sh_ram[write_req_index].tag   <= write_req_tag;
-                    sh_ram[write_req_index].valid <= 1;
-                    sh_ram[write_req_index].dirty <= 0;
-                end
-                if (w_tag_as_dirty) sh_ram[write_req_index].dirty <= 1;
-            end
-            FLUSHING: begin
-                if (sh_ram[flush_index].valid && sh_ram[flush_index].tag == flush_tag) begin
-                    sh_ram[flush_index].valid <= 0;
-                    sh_ram[flush_index].dirty <= 0;
-                end
-            end
-            default: ;
-        endcase
-    end
-
-    always @(posedge aclk) begin : shadow_check
-        if (aresetn) begin
-            if (r_state == CHECK_TAG && tag_rdata !== sh_ram[read_req_index])
-                $error("cache_filter: AR lookup idx %0d: tag_rdata %h != shadow %h", read_req_index, tag_rdata, sh_ram[read_req_index]);
-            if (w_state == CHECK_TAG && tag_rdata !== sh_ram[write_req_index])
-                $error("cache_filter: AW lookup idx %0d: tag_rdata %h != shadow %h", write_req_index, tag_rdata, sh_ram[write_req_index]);
+    // ---- N-way state invariants (doc/uarch_cache_ways.md A12) ----
+    // ranks of the set read at S2 form a permutation of 0..WAYS-1
+    logic rank_perm_ok, dup_tag;
+    always_comb begin : sva_helpers
+        logic [(1<<L_RKW)-1:0] seen;
+        seen = '0; rank_perm_ok = 1'b1; dup_tag = 1'b0;
+        for (int w = 0; w < WAYS; w++) begin
+            if (int'(se.rank[w]) >= WAYS) rank_perm_ok = 1'b0;
+            else if (seen[se.rank[w]]) rank_perm_ok = 1'b0;
+            else seen[se.rank[w]] = 1'b1;
+            for (int v = w + 1; v < WAYS; v++) if (te[w].valid && te[v].valid && te[w].tag == te[v].tag) dup_tag = 1'b1;
         end
     end
+    a_s2_onehot: assert property (@(posedge aclk) disable iff (!aresetn)
+        s2_v_q |-> $onehot0(s2_hit_oh) && $onehot(s2_sel_oh));
+    a_rank_perm: assert property (@(posedge aclk) disable iff (!aresetn) s2_v_q |-> rank_perm_ok);
+    a_no_dup_tag: assert property (@(posedge aclk) disable iff (!aresetn) s2_v_q |-> !dup_tag);
+    a_inv_first: assert property (@(posedge aclk) disable iff (!aresetn)
+        (s2_v_q && !s2_hit && any_inv) |-> !te[s2_way].valid);
+    a_s3_wr_pending: assert property (@(posedge aclk) disable iff (!aresetn)
+        s3_v_q |-> (tag_wr_en_q && tag_wr_addr_q == s3_q.idx));
+    a_no_s3_rst: assert property (@(posedge aclk) disable iff (!aresetn) !(s3_v_q && tag_wr_rst_q));
+    a_flush_onehot0: assert property (@(posedge aclk) disable iff (!aresetn) fl_v2_q |-> $onehot0(flush_hit_oh));
 
-    logic ar_fire, aw_fire;
-    assign ar_fire = s_axi_arvalid && s_axi_arready;
-    assign aw_fire = s_axi_awvalid && s_axi_awready;
-
-    // no lookup while a tag write is pending (no bypass in the tag RAM path)
+    a_rob_cred_bound:  assert property (@(posedge aclk) disable iff (!aresetn) rob_cred_q  <= L_RCW'(N_ROB));
+    a_fill_cred_bound: assert property (@(posedge aclk) disable iff (!aresetn) fill_cred_q <= L_MCW'(N_MSHR));
+    a_wbc_cred_bound:  assert property (@(posedge aclk) disable iff (!aresetn) wbc_cred_q  <= L_MCW'(N_MSHR));
+    // the flush never runs with work in flight
+    a_flush_drained:   assert property (@(posedge aclk) disable iff (!aresetn)
+        (tag_ram_state == FLUSHING) |-> drained_cred);
+    // the lookup never starts while a tag write to the same set is pending (S1 / S2 / registered write)
     a_no_accept_wr_pending: assert property (@(posedge aclk) disable iff (!aresetn)
-        (ar_fire || aw_fire) |-> !tag_wr_en_q);
-    // AR and AW are never accepted in the same cycle
-    a_no_dual_accept: assert property (@(posedge aclk) disable iff (!aresetn)
-        !(ar_fire && aw_fire));
-    // the two FSMs are never active together
-    a_fsm_excl: assert property (@(posedge aclk) disable iff (!aresetn)
-        $onehot0({r_state != IDLE, w_state != IDLE}));
-    // the read address mux follows the accepted request
-    a_rd_addr_ar: assert property (@(posedge aclk) disable iff (!aresetn)
-        ar_fire |-> (tag_rd_addr == s_axi_araddr[OFFSET_BITS +: INDEX_BITS]));
-    a_rd_addr_aw: assert property (@(posedge aclk) disable iff (!aresetn)
-        aw_fire |-> (tag_rd_addr == s_axi_awaddr[OFFSET_BITS +: INDEX_BITS]));
+        accept |-> !(tag_wr_en_q && tag_wr_addr_q == tag_rd_addr));
+    // client lengths fit the beats-per-line field (the splitter guarantees it)
+    a_arlen_in_line: assert property (@(posedge aclk) disable iff (!aresetn)
+        (s_axi_arvalid && s_axi_arready) |-> (s_axi_arlen < 8'(L_BPL)));
+    a_awlen_in_line: assert property (@(posedge aclk) disable iff (!aresetn)
+        (s_axi_awvalid && s_axi_awready) |-> (s_axi_awlen < 8'(L_BPL)));
+    // a wait on the write-back sequence is only possible inside the outstanding window
+    a_wb_window: assert property (@(posedge aclk) disable iff (!aresetn)
+        s3_v_q |-> (L_SEQ_W'(s3_q.dec_b - wb_ack_ptr) <= L_SEQ_W'(N_MSHR)));
+    a_wb_wait_window: assert property (@(posedge aclk) disable iff (!aresetn)
+        (s3_v_q && frq_wait_v) |-> (L_SEQ_W'(s3_q.k1 - wb_ack_ptr) < L_SEQ_W'(N_MSHR)));
 `endif
 
 endmodule

@@ -154,10 +154,10 @@ module tb_dpa_dm;
 
   task automatic t_dm6();
     int NP = 400; pkt_t pk[]; int expected_fill = 256; int lowrun = 0; longint unsigned acc_at_full;
-    bit armed [128]; logic [31:0] bufa [128]; int rx_ptr = 0; int done_n = 0; int dm_i = 0;
+    bit armed [256]; logic [31:0] bufa [256]; int rx_ptr = 0; int done_n = 0; int dm_i = 0;
     pk = new[NP];
     for (int i = 0; i < NP; i++) pk[i] = mk_pkt(43 + (i % 22), 0, i);
-    for (int i = 0; i < 128; i++) begin dslave6.mem[(32'h800 >> 3) + i] = {32'h0, 16'd0, 16'h0002}; armed[i] = 0; bufa[i] = 32'h8000_0000 + i * 4096; end   // ring all VALID
+    for (int i = 0; i < 256; i++) begin dslave6.mem[(32'h400 >> 3) + i] = {32'h0, 16'd0, 16'h0002}; armed[i] = 0; bufa[i] = 32'h8000_0000 + i * 4096; end   // ring all VALID
     repeat (8) @(posedge clk); rstn <= 1; cache_rstn <= 1;
     fork
       begin for (int i = 0; i < NP; i++) send_pkt(pk[i], i); end
@@ -170,17 +170,17 @@ module tb_dpa_dm;
         if (acc_at_full < expected_fill || acc_at_full > expected_fill + 2) tb_err($sformatf("T4P.6: ready fell after %0d metadata words, expected 256 (+ up to 2 FWFT stage words)", acc_at_full));
         if (ack_cnt != 0) tb_err("T4P.6: ACKs while the ring is all VALID");
         // re-arm: all entries FREE with their buffer
-        for (int i = 0; i < 128; i++) begin dslave6.mem[(32'h800 >> 3) + i] = {bufa[i], 16'd4096, 16'h0001}; armed[i] = 1; end
+        for (int i = 0; i < 256; i++) begin dslave6.mem[(32'h400 >> 3) + i] = {bufa[i], 16'd4096, 16'h0001}; armed[i] = 1; end
         // agent: consume VALID entries in order, check, re-arm
         while (done_n < NP) begin
-          logic [63:0] e = dslave6.mem[(32'h800 >> 3) + rx_ptr];
+          logic [63:0] e = dslave6.mem[(32'h400 >> 3) + rx_ptr];
           @(posedge clk);
           if (armed[rx_ptr] && e[15:0] == 16'h0002) begin
             int sz = pk[done_n].data.size();
             if (e[31:16] != sz) tb_err($sformatf("T4P.6: entry %0d VALID len=%0d expected %0d (pkt %0d)", rx_ptr, e[31:16], sz, done_n));
             if (e[63:32] !== bufa[rx_ptr]) tb_err($sformatf("T4P.6: entry %0d addr %h", rx_ptr, e[63:32]));
-            done_n++; armed[rx_ptr] = 0; rx_ptr = (rx_ptr + 1) % 128;
-            dslave6.mem[(32'h800 >> 3) + ((rx_ptr + 127) % 128)] = {bufa[(rx_ptr + 127) % 128], 16'd4096, 16'h0001}; armed[(rx_ptr + 127) % 128] = 1;
+            done_n++; armed[rx_ptr] = 0; rx_ptr = (rx_ptr + 1) % 256;
+            dslave6.mem[(32'h400 >> 3) + ((rx_ptr + 255) % 256)] = {bufa[(rx_ptr + 255) % 256], 16'd4096, 16'h0001}; armed[(rx_ptr + 255) % 256] = 1;
           end
         end
       end
@@ -191,7 +191,7 @@ module tb_dpa_dm;
     foreach (ack_idx_q[i]) if (ack_idx_q[i] != (i % 256)) begin tb_err($sformatf("T4P.6: ACK #%0d has index %0d expected %0d", i, ack_idx_q[i], i % 256)); break; end
     if (mem_stub.done_q.size() != NP) tb_err($sformatf("T4P.6: %0d mem DM transfers, expected %0d", mem_stub.done_q.size(), NP));
     for (int i = 0; i < mem_stub.done_q.size() && i < NP; i++) begin
-      if (mem_stub.done_q[i].addr !== bufa[i % 128]) begin tb_err($sformatf("T4P.6: DM cmd #%0d addr %h expected %h", i, mem_stub.done_q[i].addr, bufa[i % 128])); break; end
+      if (mem_stub.done_q[i].addr !== bufa[i % 256]) begin tb_err($sformatf("T4P.6: DM cmd #%0d addr %h expected %h", i, mem_stub.done_q[i].addr, bufa[i % 256])); break; end
       if (mem_stub.done_q[i].b.size() != pk[i].data.size()) begin tb_err($sformatf("T4P.6: DM cmd #%0d bytes %0d expected %0d", i, mem_stub.done_q[i].b.size(), pk[i].data.size())); break; end
       foreach (pk[i].data[j]) if (mem_stub.done_q[i].b[j] !== pk[i].data[j]) begin tb_err($sformatf("T4P.6: DM data #%0d byte %0d", i, j)); break; end
     end
@@ -228,17 +228,17 @@ module tb_dpa_dm;
       int tries = 0;
       rstn <= 0; cache_rstn <= 0; drv_valid <= 0;
       repeat (10) @(posedge clk);
-      for (int i = 0; i < 128; i++) dslave19.mem[(32'h800 >> 3) + i] = {buf_a, 16'd4096, 16'h0001};
+      for (int i = 0; i < 256; i++) dslave19.mem[(32'h400 >> 3) + i] = {buf_a, 16'd4096, 16'h0001};
       // arst_n released first; the first packet is offered at once (router gating: only when md_ready)
       @(posedge clk); rstn <= 1;
       fork send_pkt(p, r); join_none
       repeat (gap) @(posedge clk);
       cache_rstn <= 1;
       // lands: desc entry 0 VALID with len = size
-      while (dslave19.mem[(32'h800 >> 3)][15:0] != 16'h0002 && tries < 20000) begin @(posedge clk); tries++; end
+      while (dslave19.mem[(32'h400 >> 3)][15:0] != 16'h0002 && tries < 20000) begin @(posedge clk); tries++; end
       if (tries >= 20000) tb_err($sformatf("T4P.19 gap %0d: packet never landed", gap));
       else begin
-        if (dslave19.mem[(32'h800 >> 3)][31:16] != p.data.size()) tb_err($sformatf("T4P.19 gap %0d: len %0d expected %0d", gap, dslave19.mem[(32'h800 >> 3)][31:16], p.data.size()));
+        if (dslave19.mem[(32'h400 >> 3)][31:16] != p.data.size()) tb_err($sformatf("T4P.19 gap %0d: len %0d expected %0d", gap, dslave19.mem[(32'h400 >> 3)][31:16], p.data.size()));
         wait_cycles(50);
         foreach (p.data[i]) if (hmem.bd_rd(buf_a + i) !== p.data[i]) begin tb_err($sformatf("T4P.19 gap %0d: mem image byte %0d", gap, i)); break; end
         for (int i = 0; i < 64 && i < p.data.size(); i++) if (hcache.bd_rd(buf_a + i) !== p.data[i]) begin tb_err($sformatf("T4P.19 gap %0d: cache-side image byte %0d", gap, i)); break; end

@@ -41,13 +41,15 @@
 //             |   shows the new packet (CE-dirty lines are dropped by the invalidation, not written back)
 //  arbrace    | cache_filter AR/AW arbitration (ar_grant/aw_grant): loopback on aliasing buffers, PR read of buffer k vs PW write of k+1
 //             |   hit the same sets in the same cycles (the "arb:" line counts the AR/AW ties and the dangerous write-hit/read-miss ties)
-//  cacheroom  | dm_control cache_room gate: mode-01 packets with a 112-beat cache part back to back, dirty conflicting lines, slow HBM
+//  cacheroom  | dm_control cache_room gate: mode-01 packets with a 120-beat cache part (largest the gate passes); slow HBM writes (wlat 400, 5% ready) back to back, dirty conflicting lines, slow HBM
 //             |   writes; +force_cache_room forces the gate open and the run must hang (watchdog) - circular wait mem DM / cache DM
+//  fullline   | cache v2: 64*k-byte mode-11 packets: no HBM read for full lines (one fill only for a partial tail line, sizes 65/127/129..: exactly one per packet)
 //  stalego    | C6/D23: stale mailbox GO (and non-zero mailbox words) left in desc_mem across a lane reset: rtl_bram CLR_WORDS zeroes the
 //             |   mailbox, the CE does not boot, the job and RX words are untouched
 //  (T4L.9 elaboration of both ENABLE_CACHE values = run script runs EC=0 and EC=1; T4L.8 -> ack)
 //  T4P.6, T4P.19 (dma_packet_writer-level) -> tb_dpa_dm.sv.   T7 -> tb_dpa_wrapper.sv.
 //==============================================================================================
+`define LCF dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance
 module tb_dpa_lane;
   import dpa_tb_pkg::*;
   import metadata_pkg::*;
@@ -56,8 +58,8 @@ module tb_dpa_lane;
   parameter int LANE = 0;
   parameter real AXIL_HALF = 3.1;       // axil_aclk half period (ns); axis_aclk is 4 ns period (asynchronous)
   localparam int L = cache_ss_pkg::CACHE_BLOCK_SIZE;
-  localparam int NENT = 128;
-  localparam logic [31:0] RX_BASE = 32'h0800, TX_BASE = 32'h0C00;
+  localparam int NRX = 256, NTX = 128;     // RX ring 2 KB at 0x400, TX ring 1 KB at 0xC00 (dpa_pkg DESC_*_RING_*)
+  localparam logic [31:0] RX_BASE = 32'h0400, TX_BASE = 32'h0C00;
 
   // ------------------------------------------------------------------ clocks / resets
   logic axis_clk = 0, axil_clk = 0;
@@ -225,29 +227,39 @@ module tb_dpa_lane;
   end
 
 
-  // cache_filter AR/AW tie monitor (coverage of the arbitration fix): AR and AW valid in the same cycle while both
-  // FSMs are idle and the tag RAM is ready = a cycle in which the unarbitrated design would accept both
+  // cache_filter AR/AW tie monitor (coverage of the arbitration): AR and AW both eligible at the S0 arbiter in the same cycle
+  // (both queue heads valid, W burst buffered, S0 open). v2 design: one request per cycle, prefer_w_q alternates; same-set ties are the
+  // hazard cases (the loser is blocked until the winner's tag write). Probes: arq_hv/awq_hv/burst_avail/gate (cache_filter internals),
+  // tag_ram[way][set] = {valid, dirty, tag[TGB]}, set_ram[set] = {wbseq[7], rank[way]} (uarch_cache_ways.md A11)
   longint unsigned arb_tie = 0, arb_tie_same_set = 0, arb_tie_harm = 0;
   if (EC) begin : g_arb_mon
-    wire cf_tie = dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_arvalid
-               && dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_awvalid
-               && dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.r_state == 3'd0
-               && dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.w_state == 3'd0
-               && dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.tag_ram_state == 2'd1;
-    localparam int OFB = $clog2(L), IXB = $clog2(cache_ss_pkg::CACHE_SIZE) - $clog2(L);
-    wire [IXB-1:0] cf_ar_idx = dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_araddr[OFB +: IXB];
-    wire [IXB-1:0] cf_aw_idx = dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_awaddr[OFB +: IXB];
+    localparam int WYS = cache_ss_pkg::CACHE_WAYS, WB = $clog2(WYS), RKW = (WB < 1) ? 1 : WB;
+    localparam int OFB = $clog2(L), IXB = $clog2(cache_ss_pkg::CACHE_SIZE) - $clog2(L) - WB, TGB = 32 - OFB - IXB;
+    wire cf_tie = `LCF.arq_hv && `LCF.awq_hv && `LCF.burst_avail && `LCF.gate;
+    // set = hashed index (cache_ss_pkg::cache_set_hash, computed from the address: independent of the RTL's queue entry)
+    wire [IXB-1:0] cf_ar_idx = IXB'(cache_ss_pkg::cache_set_hash(32'(`LCF.arq_h.addr[OFB+IXB +: TGB]), 16'(`LCF.arq_h.addr[OFB +: IXB]), IXB));
+    wire [IXB-1:0] cf_aw_idx = IXB'(cache_ss_pkg::cache_set_hash(32'(`LCF.awq_h.addr[OFB+IXB +: TGB]), 16'(`LCF.awq_h.addr[OFB +: IXB]), IXB));
+    wire [TGB-1:0] cf_ar_tag = `LCF.arq_h.addr[OFB+IXB +: TGB];
+    wire [TGB-1:0] cf_aw_tag = `LCF.awq_h.addr[OFB+IXB +: TGB];
     always @(posedge axis_clk) if (axis_rstn && cf_tie) begin
       arb_tie++;
       if (cf_ar_idx == cf_aw_idx) begin
         arb_tie_same_set++;
-        // the dangerous tie: the write hits the line (valid, same tag) that the read (other tag) is about to replace
-        if (dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.tag_ram[cf_aw_idx].valid &&
-            dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.tag_ram[cf_aw_idx].tag ==
-            dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_awaddr[OFB+IXB +: 32-OFB-IXB] &&
-            dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_araddr[OFB+IXB +: 32-OFB-IXB] !=
-            dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance.cache_filter_instance.s_axi_awaddr[OFB+IXB +: 32-OFB-IXB])
-          arb_tie_harm++;
+        // the dangerous tie: the write hits the line (valid, same tag, way w) that the read (other tag, a miss) is about to replace:
+        // the victim of the read is the lowest invalid way, else the way of rank WAYS-1 (all ways of the set are checked)
+        begin
+          bit any_inv, rd_hit, wr_hit, wr_is_victim; int inv_w, lru_w, wr_w; logic [TGB+1:0] te;
+          any_inv = 0; rd_hit = 0; wr_hit = 0; inv_w = 0; lru_w = 0; wr_w = 0;
+          for (int w = WYS - 1; w >= 0; w--) begin
+            te = `LCF.tag_ram[w][cf_aw_idx];
+            if (!te[TGB+1]) begin any_inv = 1; inv_w = w; end
+            if (te[TGB+1] && te[TGB-1:0] == cf_ar_tag) rd_hit = 1;
+            if (te[TGB+1] && te[TGB-1:0] == cf_aw_tag) begin wr_hit = 1; wr_w = w; end
+            if (int'(`LCF.set_ram[cf_aw_idx][w*RKW +: RKW]) == WYS - 1) lru_w = w;
+          end
+          wr_is_victim = (any_inv ? inv_w : lru_w) == wr_w;
+          if (wr_hit && !rd_hit && cf_ar_tag != cf_aw_tag && wr_is_victim) arb_tie_harm++;
+        end
       end
     end
   end
@@ -381,7 +393,7 @@ module tb_dpa_lane;
   // HBM image (modes 00/01, and 11 with EC=0), optionally loops the packet back over the TX ring, and re-arms
   // the entry after the TX entry completed (as the loopback firmware does).
   pkt_t        sent_q[$];
-  logic [31:0] ring_addr [NENT];
+  logic [31:0] ring_addr [NRX];
   int          ring_cap = 4096;
   int          rx_ptr = 0, tx_ptr = 0;
   bit          agent_loopback = 1;
@@ -391,14 +403,30 @@ module tb_dpa_lane;
   int unsigned agent_done = 0, agent_tx_posted = 0;
   typedef struct { int rx_idx; int tx_idx; } pend_t;
   pend_t pend[$];
-  bit          ring_bad [NENT];       // test-injected bad entries (HW writes INVALID and skips)
+  bit          ring_bad [NRX];       // test-injected bad entries (HW writes INVALID and skips)
   int unsigned agent_bad_seen = 0;
+
+  // k-th alias of `a` in the 32 KB cache (address a + k * 32 KB, tag + k * WAYS in units of the way size 32 KB / WAYS: the index bits stay, so
+  // the buffers of a set of aliases never overlap), with the index bits above the 4 KB page offset corrected so that the page maps to the same
+  // block of sets (the hash only permutes the lines inside the block when the tag differs in its low bits). Without the hash: a + k * 32 KB.
+  // WAYS: the index has IB = log2(32 KB / (L * WAYS)) bits, so a set holds one line of each of WAYS aliases; evictions need more than WAYS aliases.
+  function automatic logic [31:0] alias_addr(logic [31:0] a, int k);
+    localparam int OFB = $clog2(L), IXB = $clog2(cache_ss_pkg::CACHE_SIZE) - $clog2(L) - $clog2(cache_ss_pkg::CACHE_WAYS), TGB = 32 - OFB - IXB;
+    logic [31:0] t0, t1, pg_mask; logic [15:0] ix, c;
+    t0 = a >> (OFB + IXB); t1 = t0 + 32'(k) * 32'(cache_ss_pkg::CACHE_WAYS);
+    ix = 16'(a >> OFB) & 16'((1 << IXB) - 1);
+    c  = 16'(cache_ss_pkg::cache_fold_tag(t0, IXB) ^ cache_ss_pkg::cache_fold_tag(t1, IXB));
+    if (!cache_ss_pkg::CACHE_INDEX_HASH) c = '0;
+    pg_mask = ~32'((4096 >> OFB) - 1);                       // idx bits above the page (4096/L lines)
+    ix = (ix ^ (c & 16'(pg_mask))) & 16'((1 << IXB) - 1);
+    return (t1 << (OFB + IXB)) | (32'(ix) << OFB) | (a & ((32'd1 << OFB) - 32'd1));
+  endfunction
 
   function automatic logic [31:0] buf_for(int idx, int stride = 4096);
     return 32'h8020_0000 + idx * stride;
   endfunction
 
-  task automatic arm_all_rx(int stride = 4096, int n = NENT);
+  task automatic arm_all_rx(int stride = 4096, int n = NRX);
     for (int i = 0; i < n; i++) begin ring_addr[i] = buf_for(i, stride); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
   endtask
 
@@ -429,7 +457,7 @@ module tb_dpa_lane;
         if (tag == 0) begin
           agent_bad_seen++; ring_bad[rx_ptr] = 0;
           host_arm(RX_BASE, rx_ptr, ring_addr[rx_ptr], ring_cap, 1);
-          rx_ptr = (rx_ptr + 1) % NENT;
+          rx_ptr = (rx_ptr + 1) % NRX;
         end
       end else if (tag == 2) begin
         pkt_t p;
@@ -448,12 +476,12 @@ module tb_dpa_lane;
             host_arm(TX_BASE, tx_ptr, addr, p.data.size(), 2);
             pend.push_back('{rx_idx: rx_ptr, tx_idx: tx_ptr});
             agent_tx_posted++;
-            tx_ptr = (tx_ptr + 1) % NENT;
+            tx_ptr = (tx_ptr + 1) % NTX;
           end else begin
             host_arm(RX_BASE, rx_ptr, ring_addr[rx_ptr], ring_cap, 1);
           end
           agent_done++;
-          rx_ptr = (rx_ptr + 1) % NENT;
+          rx_ptr = (rx_ptr + 1) % NRX;
         end
       end
       agent_service_tx();
@@ -479,41 +507,46 @@ module tb_dpa_lane;
   endtask
 
   // ------------------------------------------------------------------ invalidation expectation
-  function automatic bit exp_inval(pkt_t p, logic [31:0] addr, output logic [31:0] s, output logic [31:0] e);
+  // expected invalidation events of one packet, in order: [pre-write, post-write]. Returns their number (0..2);
+  // ps/pe = pre-write range, qs/qe = post-write range (valid when the number is 2).
+  //   mode 00/10: pre and post = [addr, end];  mode 01: pre = [addr, end] (header lines included), post = [hdr_line_end, end]
+  //   (no post when the line-extended header covers the packet);  mode 11: none
+  function automatic int exp_inval(pkt_t p, logic [31:0] addr, output logic [31:0] ps, output logic [31:0] pe, output logic [31:0] qs, output logic [31:0] qe);
     int size = p.data.size(); logic [31:0] hdr_end, hdr_line_end; int cache_bytes;
-    s = 0; e = 0;
+    ps = 0; pe = 0; qs = 0; qe = 0;
     if (p.mode == 3) return 0;
+    ps = addr; pe = addr + size - 1;
     if (p.mode == 1) begin
       hdr_end = addr + p.hdr; hdr_line_end = (hdr_end + L - 1) & ~(L - 1);
       cache_bytes = (hdr_line_end - addr >= size) ? size : (hdr_line_end - addr);
-      if (cache_bytes >= size) return 0;
-      s = hdr_line_end; e = addr + size - 1; return 1;
+      if (cache_bytes >= size) return 1;
+      qs = hdr_line_end; qe = pe; return 2;
     end
-    s = addr; e = addr + size - 1; return 1;
+    qs = ps; qe = pe; return 2;
   endfunction
 
   // send one packet (agent must be running with a ring armed), wait for it, check invalidation events
   // returns the number of invalidation events seen
-  int inval_exp_cnt = 2;   // pre-write + post-write invalidation (dm_control S3_PREINV, rev after review M1)
   task automatic one_pkt_checked(pkt_t p, logic [31:0] addr, string what);
-    logic [31:0] es, ee; bit ev_exp = exp_inval(p, addr, es, ee);
+    logic [31:0] ps, pe, qs, qe; int n_exp = exp_inval(p, addr, ps, pe, qs, qe);
     int unsigned n0 = agent_done;
     inv_ev.delete(); pw_valid_seen = 0;
     cur_chk_pkt = p; cur_chk_addr = addr; cur_chk_valid = (p.mode != 3);
     sent_q.push_back(p);
     send_pkt(p);
     wait_agent(n0 + 1, 400000, what);
-    if (!ev_exp) begin
+    if (n_exp == 0) begin
       if (inv_ev.size() != 0) tb_err($sformatf("%s: expected no invalidation, got %0d (%h..%h)", what, inv_ev.size(), inv_ev[0].s, inv_ev[0].e));
     end else begin
       bit any_ok = 0;
-      if (inv_ev.size() != inval_exp_cnt) tb_err($sformatf("%s: %0d invalidation events (expected %0d = pre + post)", what, inv_ev.size(), inval_exp_cnt));
+      if (inv_ev.size() != n_exp) tb_err($sformatf("%s: %0d invalidation events (expected %0d: pre-write%s)", what, inv_ev.size(), n_exp, (n_exp == 2) ? " + post-write" : " only"));
       foreach (inv_ev[i]) begin
+        logic [31:0] es = (i == 0) ? ps : qs, ee = (i == 0) ? pe : qe;
         if (inv_ev[i].s !== es || inv_ev[i].e !== ee)
-          tb_err($sformatf("%s: invalidation [%h..%h] expected [%h..%h] (mode %0d size %0d addr %h)", what, inv_ev[i].s, inv_ev[i].e, es, ee, p.mode, p.data.size(), addr));
+          tb_err($sformatf("%s: invalidation %0d [%h..%h] expected [%h..%h] (mode %0d size %0d addr %h)", what, i, inv_ev[i].s, inv_ev[i].e, es, ee, p.mode, p.data.size(), addr));
         if (inv_ev[i].hbm_ok) any_ok = 1;
       end
-      if (inv_ev.size() > 0 && !any_ok) tb_err($sformatf("%s: no invalidation was issued after the memory write landed", what));
+      if (n_exp == 2 && inv_ev.size() > 0 && !any_ok) tb_err($sformatf("%s: no invalidation was issued after the memory write landed", what));
       if (pw_valid_seen && pw_valid_snapshot_ev != inv_ev.size()) tb_err($sformatf("%s: invalidation after the VALID write (%0d -> %0d events)", what, pw_valid_snapshot_ev, inv_ev.size()));
     end
     cur_chk_valid = 0;

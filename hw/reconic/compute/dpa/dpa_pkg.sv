@@ -29,7 +29,18 @@ localparam DRAM_CH_NUMBER       = CLUSTER_NUMBER; // snitch clusters
 localparam ce_AddrWidth         = 32;
 localparam ce_DataWidth         = 64;
 localparam ce_IdWidthCore       = 1;
-localparam ce_IdWidthToUncore   = ce_IdWidthCore + $clog2(3 * CORE_NUMBER);  // 1 + clog2(3*CORE_NUMBER) = 3 (each core exposes 3 channels)
+// ID width of the CE uncore port, per core (the CE define is a compile flag of every flow, see dpa/tb/run_lane_tb_xcm.sh):
+//   VexRiscv (CE_VEX): 1 + clog2(CORE_NUMBER) = clog2(2 * CORE_NUMBER) = 1 for one core: only the port-select bits (I$/D$ and the core)
+//                      leave the CE, the constant 0 id of the VexRiscv buses is dropped inside compute_engine_vex
+//   riscv-mini (CE_MINI): 1 + clog2(2 * CORE_NUMBER) = 2 (the tile's 5-bit ids are remapped to 1 + 1 bits; structural minimum would be 1 + clog2(CORE_NUMBER))
+//   snitch (default):  1 + clog2(3 * CORE_NUMBER) = 3 (each core exposes 3 channels)
+`ifdef CE_VEX
+localparam ce_IdWidthToUncore   = ce_IdWidthCore + $clog2(1 * CORE_NUMBER);
+`elsif CE_MINI
+localparam ce_IdWidthToUncore   = ce_IdWidthCore + $clog2(2 * CORE_NUMBER);
+`else
+localparam ce_IdWidthToUncore   = ce_IdWidthCore + $clog2(3 * CORE_NUMBER);
+`endif
 localparam ce_IdWidthToPerifs   = ce_IdWidthToUncore + $clog2(CLUSTER_NUMBER); 
 localparam ce_IdWidth_unif_dram = ce_IdWidthToUncore + $clog2(CLUSTER_NUMBER); 
 localparam ce_UserWidth         = 1;
@@ -54,8 +65,10 @@ localparam int unsigned desc_bram_id_width  = ce_IdWidthToUncore + $clog2(DESC_M
 // Descriptor memory map (byte offsets in the lane window; mirrored in dpa_desc_map.h)
 localparam int unsigned DESC_MBOX_OFFSET    = 'h000;
 localparam int unsigned DESC_MBOX_BYTES     = 'h80;   // 16 harts x 8 B: cleared by desc_mem after every lane reset
-localparam int unsigned DESC_RX_RING_BASE   = 'h800;
+localparam int unsigned DESC_RX_RING_BASE   = 'h400;   // 0x080..0x3FF = job area (896 B)
+localparam int unsigned DESC_RX_RING_ENTRIES = 256;    // 2 KB, = desc_pkg::NUM_RX_DESC
 localparam int unsigned DESC_TX_RING_BASE   = 'hC00;
+localparam int unsigned DESC_TX_RING_ENTRIES = 128;    // 1 KB, = desc_pkg::NUM_TX_DESC
 
 // Packet reader MM2S commands in flight (= packet_reader.MAX_INFLIGHT = dma_packet_writer.PR_MAX_INFLIGHT)
 localparam int unsigned PR_MAX_INFLIGHT     = 32;

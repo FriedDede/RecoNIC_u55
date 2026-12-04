@@ -55,7 +55,7 @@ H1 lookup vs pending write: guard !tag_wr_en_q (only stalls the first READY cycl
 Hit: +1 cycle (c+2 → c+3 to m_cache_ar/awvalid). Clean/dirty miss: +1. Invalidation of N pages: s+N+1 → s+N+4 (+3 once). Malformed range: unchanged. First accept after reset: +1.
 
 ### 1.8 Tests
-Full lane regression at L 64/128/256 and EC 0, plus tb_cache_filter (sim_cache_filter.do). Add: (a) stale tag at NUM_SETS-1 before reset, AR to it at first cycle after reset must miss; (b) write hit then immediate AR to same set, other tag, must evict; (c) flush range wrapping past NUM_SETS with dirty lines at both pages of one index; (d) sim-only shadow array with old immediate-write semantics, assert tag_rdata == shadow at CHECK_TAG; (e) SVA under `ifndef SYNTHESIS`: (ar_fire||aw_fire) |-> !tag_wr_en_q; !(ar_fire && aw_fire); $onehot0({r_state!=IDLE, w_state!=IDLE}).
+Full lane regression at L 64/128/256 and EC 0, plus tb_cache_filter (cache_subsystem/tb/sim_cache_filter.do). Add: (a) stale tag at NUM_SETS-1 before reset, AR to it at first cycle after reset must miss; (b) write hit then immediate AR to same set, other tag, must evict; (c) flush range wrapping past NUM_SETS with dirty lines at both pages of one index; (d) sim-only shadow array with old immediate-write semantics, assert tag_rdata == shadow at CHECK_TAG; (e) SVA under `ifndef SYNTHESIS`: (ar_fire||aw_fire) |-> !tag_wr_en_q; !(ar_fire && aw_fire); $onehot0({r_state!=IDLE, w_state!=IDLE}).
 
 ## 2. Mailbox clear on lane reset (option (a))
 
@@ -69,6 +69,6 @@ Design: stall at the memory port inside rtl_bram.
 - One port, registered select: addr = busy ? clr_idx : mem addr; wdata = busy ? 0 : wdata; strb = busy ? '1 : strb. Write when busy or axi_we, else read on axi_re.
 - Timing: 16 cycles after axis_rstn release, first access granted at cycle 16. lane_rst_done unchanged (+3). Host writes in the window are stalled, not lost.
 - Confirm in sim that pulp axi_to_mem handles mem_gnt = 0 as a stall (axi_to_mem.sv:58-60).
-- Not cleared on purpose: job area 0x080-0x7FF, RX ring, TX ring (stale TX VALID still replays after a lane reset: left to the driver clear, D23).
+- Not cleared on purpose: job area 0x080-0x3FF, RX ring, TX ring (stale TX VALID still replays after a lane reset: left to the driver clear, D23).
 
 Tests: stalego passes and joins the default regression (remove KNOWN-FAILING marking and its xfail line); extend it: backdoor non-zero writes to all 16 mailbox words, job word 0x080 and RX word 0x800 during reset, then check mailbox == 0 and the others unchanged. t_reset: lane_rst_done delay stays 3. SVA in rtl_bram: mem_rvalid |-> $past(mem_req && mem_gnt); on $fell(clr_busy_q) mem[0..CLR_WORDS-1] == 0.

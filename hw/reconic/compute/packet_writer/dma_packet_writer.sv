@@ -5,13 +5,10 @@ module dma_packet_writer
     import metadata_pkg::*;
     import dpa_pkg::*;
 #(
-    parameter int unsigned AXI_CACHE_ADDR_WIDTH = 0,
-    parameter int unsigned AXI_CACHE_DATA_WIDTH = 0,
-    parameter int unsigned AXI_CACHE_ID_WIDTH   = 0,
-    parameter int unsigned AXI_CACHE_USER_WIDTH = 0,
     parameter int unsigned CACHE_LINE_BYTES     = cache_ss_pkg::CACHE_BLOCK_SIZE, // the cache's CACHE_BLOCK_SIZE
     parameter int unsigned CACHE_MAX_BURST      = (CACHE_LINE_BYTES / 64 > 1) ? CACHE_LINE_BYTES / 64 : 1,
-    parameter int unsigned RING_BASE            = 'h800, // RX descriptor ring base in desc_mem
+    parameter int unsigned RING_BASE            = 'h400, // RX descriptor ring base in desc_mem
+    parameter int unsigned NUM_DESC             = desc_pkg::NUM_RX_DESC, // RX descriptor ring entries
     parameter int unsigned PR_MAX_INFLIGHT      = 32     // must equal the packet reader's MAX_INFLIGHT
 )
 (
@@ -120,7 +117,8 @@ end
     dm_control #(
       .DATA_WIDTH           (512),
       .CACHE_LINE_BYTES     (CACHE_LINE_BYTES),
-      .RING_BASE            (RING_BASE)
+      .RING_BASE            (RING_BASE),
+      .NUM_DESC             (NUM_DESC)
     ) dm_control_instance (
       .clk(aclk),
       .rstn(arst_n),
@@ -213,8 +211,8 @@ end
 
     // "cache" DMA: S2MM from dm_control, MM2S exported to the packet reader
     kvs_dma_axi #(
-      .MAX_OUTSTANDING_RD (8),
-      .MAX_OUTSTANDING_WR (4),
+      .MAX_OUTSTANDING_RD (32),
+      .MAX_OUTSTANDING_WR (16),
       .RD_FIFO_DEPTH      (64),
       .MAX_BURST          (CACHE_MAX_BURST),
       .RD_CMD_Q_DEPTH     (PR_MAX_INFLIGHT),

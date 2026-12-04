@@ -37,7 +37,7 @@ module tb_packet_reader;
   parameter int unsigned STS_DEPTH         = 2 * RD_CMD_Q_DEPTH;
   parameter int unsigned RD_FIFO_DEPTH     = 64;
 
-  localparam int unsigned NDESC     = NUM_DESCRIPTORS;               // 128
+  localparam int unsigned NDESC     = desc_pkg::NUM_TX_DESC;            // 128
   localparam int unsigned RING_END  = RING_BASE + NDESC * 8;
   localparam logic [15:0] TAG_INVALID = INVALID;
   localparam logic [15:0] TAG_FREE    = FREE;

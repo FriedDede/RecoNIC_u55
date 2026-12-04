@@ -11,7 +11,8 @@ module dm_control #(
   parameter int PKT_FIFO_DEPTH        = 128,  // incoming packet buffer, in DATA_WIDTH beats
   parameter int DM_STREAM_FIFO_DEPTH  = 128,  // per-DM output packet stream buffer, in beats
   parameter int CACHE_LINE_BYTES      = cache_ss_pkg::CACHE_BLOCK_SIZE, // must match the cache's CACHE_BLOCK_SIZE
-  parameter int unsigned RING_BASE    = 'h800, // byte address of the RX descriptor ring in desc_mem
+  parameter int unsigned RING_BASE    = 'h400, // byte address of the RX descriptor ring in desc_mem
+  parameter int unsigned NUM_DESC     = desc_pkg::NUM_RX_DESC, // RX ring entries (power of two)
   parameter int POLL_BACKOFF          = 64,    // cycles between two reads of a not-FREE ring entry
   parameter int META_FIFO_DEPTH       = 256    // metadata FIFO (>= PKT_FIFO_DEPTH)
 ) (
@@ -105,19 +106,26 @@ module dm_control #(
   // Descriptor ring addressing derived from the connected AXI_BUS instance,
   // so this module doesn't need to import dpa_pkg for its widths.
   // -------------------------------------------------------------------------
-  localparam int HEAD_WIDTH      = $clog2(NUM_DESCRIPTORS);
+  localparam int HEAD_WIDTH      = $clog2(NUM_DESC);
   localparam int DESC_BYTES      = $bits(desc_t) / 8;   // 8
   localparam int DESC_BYTE_SHIFT = $clog2(DESC_BYTES);  // 3
+`ifdef XCELIUM
+  // Xcelium rejects interface parameters in a constant expression (xmelab *E,NOTDOT); Questa rejects the $bits form (vlog-2986)
+  localparam int DESC_ADDR_WIDTH = $bits(axim_desc.aw_addr);
+  localparam int DESC_STRB_WIDTH = $bits(axim_desc.w_data) / 8;
+`else
   localparam int DESC_ADDR_WIDTH = axim_desc.AXI_ADDR_WIDTH;
   localparam int DESC_STRB_WIDTH = axim_desc.AXI_DATA_WIDTH / 8;
+`endif
 
-  `ASSERT_INIT(RingBaseAligned, RING_BASE % (NUM_DESCRIPTORS * DESC_BYTES) == 0)
-  `ASSERT_INIT(RingFits, 64'(RING_BASE) + 64'(NUM_DESCRIPTORS * DESC_BYTES) <= (64'd1 << DESC_ADDR_WIDTH))
+  `ASSERT_INIT(RingBaseAligned, RING_BASE % DESC_BYTES == 0)
+  `ASSERT_INIT(RingSizePow2, NUM_DESC >= 2 && (NUM_DESC & (NUM_DESC - 1)) == 0)
+  `ASSERT_INIT(RingFits, 64'(RING_BASE) + 64'(NUM_DESC * DESC_BYTES) <= (64'd1 << DESC_ADDR_WIDTH))
   `ASSERT_INIT(CmdFits, 32 + MEM_ADDR_WIDTH + 4 <= CMD_WIDTH)
 
-  // OR is exact: RING_BASE is aligned to the ring size (ASSERT_INIT above)
+  // RING_BASE need not be aligned to the ring size (the RX ring is 2 KB at 0x400): add the entry offset
   function automatic logic [DESC_ADDR_WIDTH-1:0] desc_byte_addr(input logic [HEAD_WIDTH-1:0] idx);
-    return DESC_ADDR_WIDTH'(RING_BASE) |
+    return DESC_ADDR_WIDTH'(RING_BASE) +
            { {(DESC_ADDR_WIDTH-HEAD_WIDTH-DESC_BYTE_SHIFT){1'b0}}, idx, {DESC_BYTE_SHIFT{1'b0}} };
   endfunction
 
@@ -487,9 +495,14 @@ module dm_control #(
   // (by Stage 3, once the write has actually landed).
   // Mode 01 (header through the cache, full packet to memory): the payload
   // lines beyond the header's cache lines bypass the cache, so stale lines
-  // over [hdr_line_end, end] are invalidated too (the header lines hold
-  // written-through data and must stay).
+  // over [hdr_line_end, end] are invalidated after the write (the header
+  // lines hold written-through data and must stay). The pre-write
+  // invalidation (S3_PREINV) covers the whole range [addr, end] in every
+  // memory mode, header lines included: a dirty line left there by an
+  // earlier use of the buffer is dropped before the header is written
+  // through the cache, so it can't be evicted over the new memory data.
   logic needs_invalidate, mode01_payload;
+  logic preinv_needed;   // pre-write invalidation of the whole packet range [addr, end]: every packet that goes to memory (modes 00, 01, 10)
   logic needs_invalidate_d, mode01_payload_d;
   logic [31:0] inval_start32, inval_end32;
 
@@ -553,6 +566,7 @@ module dm_control #(
     cache_bytes      <= (cache_full_packet || hdr_covers_pkt) ? packet_size : hdr_ext_bytes;
     mode01_payload   <= mode01_payload_d;
     needs_invalidate <= needs_invalidate_d;
+    preinv_needed    <= mem_only;
     inval_start32    <= mode01_payload_d ? (s3_op.addr + 32'(hdr_ext_bytes)) : s3_op.addr;
     inval_end32      <= s3_op.addr + 32'(packet_size) - 32'd1;
   end : s3_stage_b_ff
@@ -588,7 +602,7 @@ module dm_control #(
   // earliest one cycle later: the range is registered off the Stage 2 adders
   always_ff @(posedge clk) begin : preinv_range_ff
     if (s3_state == S3_CMD) begin
-      preinv_start_q <= inval_start32;
+      preinv_start_q <= s3_op.addr;   // whole packet, header lines included (the post-write range inval_start32 skips them in mode 01)
       preinv_end_q   <= inval_end32;
     end
   end : preinv_range_ff
@@ -653,7 +667,7 @@ module dm_control #(
           // OUT_OF_MEM and fall through to sink the packet's bytes
           metadata_out_valid = 1'b1;
           s3_state_next       = S3_STREAM;
-        end else if (needs_invalidate && !preinv_done) begin
+        end else if (preinv_needed && !preinv_done) begin
           // pre-write invalidation: drop (dirty or clean) cache lines over
           // the range before any DM write is issued, so a stale dirty line
           // can't be evicted over the new data. The invalidation port is

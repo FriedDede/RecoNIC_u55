@@ -19,6 +19,10 @@
     return d;
   endfunction
 
+  // aliasing buffers (32 KB apart: the same sets): more than CACHE_WAYS of them are needed to force evictions (4 for the direct-mapped cache);
+  // a power of two (it must divide the 256 RX ring entries: the buffer of entry i is i % nbuf)
+  localparam int NB_ALIAS = (cache_ss_pkg::CACHE_WAYS < 4) ? 4 : 2 * cache_ss_pkg::CACHE_WAYS;
+
   // boot the coherence payload with job parameters; returns once the RX ring is armed
   task automatic coh_boot(string path, int unsigned base, int unsigned stride, int nbuf, int cap, int conf);
     ce_desc_wr_ok = 1; chk_desc_balance = 0;
@@ -29,14 +33,14 @@
     host.wr(32'h000, 32'h8001_0000); host.wr(32'h004, MBOX_GO);
     begin
       int t = 0; int tg2;
-      do begin wait_cycles(2000); host_tag(RX_BASE, 127, tg2); t++; end while (tg2 != 1 && t < 400);
+      do begin wait_cycles(2000); host_tag(RX_BASE, NRX-1, tg2); t++; end while (tg2 != 1 && t < 400);
       if (tg2 != 1) tb_err("coh: RX ring not armed by the payload within the timeout");
     end
   endtask
 
   // preset = test name. +npkts=<n> overrides the packet count.
   task automatic t_coh(string preset);
-    int npk = 160, mode_sel = -1, nbuf = 128, conf = 0, win = 0, minsz = 43, maxsz = 2000, bp = 0, gap = 0;
+    int npk = 160, mode_sel = -1, nbuf = 256, conf = 0, win = 0, minsz = 43, maxsz = 2000, bp = 0, gap = 0;
     int unsigned stride = 2048, base = 32'h8010_0000;
     int hdrs [6] = '{42, 64, 65, 100, 128, 300};
     int modes_[3] = '{0, 1, 3};
@@ -44,10 +48,10 @@
     pkt_t p;
     case (preset)
       "coh":       begin npk = 200; bp = 1; end
-      "coh_m00":   begin mode_sel = 0; nbuf = 4; stride = 32'h8000; conf = 4; win = 4; npk = 120; maxsz = 1200; end
-      "coh_m01":   begin mode_sel = 1; nbuf = 4; stride = 32'h8000; conf = 4; win = 4; npk = 120; maxsz = 1200; end
-      "coh_m11":   begin mode_sel = 3; nbuf = 4; stride = 32'h8000; conf = 4; win = 4; npk = 120; maxsz = 1200; end
-      "coh_alias": begin nbuf = 4; stride = 32'h8000; conf = 6; win = 4; npk = 150; maxsz = 1500; end
+      "coh_m00":   begin mode_sel = 0; nbuf = NB_ALIAS; stride = 32'h8000; conf = 4; win = 4; npk = 120; maxsz = 1200; end
+      "coh_m01":   begin mode_sel = 1; nbuf = NB_ALIAS; stride = 32'h8000; conf = 4; win = 4; npk = 120; maxsz = 1200; end
+      "coh_m11":   begin mode_sel = 3; nbuf = NB_ALIAS; stride = 32'h8000; conf = 4; win = 4; npk = 120; maxsz = 1200; end
+      "coh_alias": begin nbuf = NB_ALIAS; stride = 32'h8000; conf = 6; win = 4; npk = 150; maxsz = 1500; end
       "coh_cont":  begin nbuf = 16; stride = 32'h8000; conf = 12; win = 16; npk = 120; minsz = 500; maxsz = 1500; bp = 1; end
       default: ;
     endcase
@@ -81,18 +85,18 @@
   endtask
 
   // ---------------------------------------------------------------- cache_filter AR/AW arbitration guard
-  // Loopback with a small window of buffers that alias in the 32 KB direct-mapped cache (stride 32 KB): while the PW writes
+  // Loopback with a small window of buffers that alias in the 32 KB cache (stride 32 KB; NB_ALIAS > CACHE_WAYS of them): while the PW writes
   // buffer k+1 (mode 11, through the cache) the PR reads buffer k back for TX, line for line on the same sets with other
   // tags. A write hit racing a read miss of the same set (both accepted in one cycle) loses data, seen at the TX port.
   // The TB counts the dangerous ties (arb: line of the stats output).
   task automatic t_arbrace();
-    int npk = 400, nbuf = 4, bp = 0, mm;
+    int npk = 400, nbuf = NB_ALIAS, bp = 0, mm;
     int szs [4] = '{1472, 2000, 1000, 1536};
     void'($value$plusargs("npkts=%d", npk)); void'($value$plusargs("bp=%d", bp));
     void'($value$plusargs("nbuf=%d", nbuf));
     bringup(0);
     ring_cap = 4096;
-    for (int i = 0; i < NENT; i++) begin ring_addr[i] = 32'h8040_0000 + (i % nbuf) * 32'h8000; host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = alias_addr(32'h8040_0000, i % nbuf); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
     start_agent(1);
     agent_poll_gap = 1;
     if (bp) begin txm.bp_mode = 1; txm.bp_pct = 60; end
@@ -116,14 +120,15 @@
   // HBM writes are slow (long W latency, low ready probability) so evictions are slow. +force_cache_room forces dm_control's
   // cache_room to 1 (TB-side force): the same run must then hang (watchdog), proving the stimulus builds the circular wait.
   task automatic t_cacheroom();
-    int npre = 2, nm01 = 6, hdr = 7168, pay = 1024, wlat = 40, wrdy = 30;
+    int npre = (cache_ss_pkg::CACHE_WAYS > 2) ? cache_ss_pkg::CACHE_WAYS : 2, nm01 = 6, hdr = 7680, pay = 1024, wlat = 400, wrdy = 5;
     bit frc = $test$plusargs("force_cache_room");
     pkt_t p, ps[$];
     void'($value$plusargs("nm01=%d", nm01)); void'($value$plusargs("wlat=%d", wlat)); void'($value$plusargs("wrdy=%d", wrdy));
-    void'($value$plusargs("npre=%d", npre));
+    void'($value$plusargs("npre=%d", npre)); void'($value$plusargs("hdr=%d", hdr));
     bringup(0);
-    ring_cap = 8192; agent_check_hbm = 0;
-    for (int i = 0; i < NENT; i++) begin ring_addr[i] = 32'h8100_0000 + i * 32'h8000; host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
+    ring_cap = hdr + pay + 1024;   // hdr: max the gate lets through (cache stream FIFO 128 beats = 8 KB). v2 cache absorbs it at L >= 128 (W FIFO 64 beats + 32 write-back lines), so the force_cache_room hang only forms at L = 64
+    agent_check_hbm = 0;
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = alias_addr(32'h8100_0000, i); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
     start_agent(0);
     if (frc) begin
       force dut.pw_inst.dm_control_instance.cache_room = 1'b1;
@@ -140,13 +145,47 @@
     $display("CROOM: %0d mode-11 + %0d mode-01 packets (cache part %0d B = %0d beats) written and read back, t=%0t", npre, nm01, hdr, hdr / 64, $time);
   endtask
 
+  // ---------------------------------------------------------------- fullline: cache v2 skips the refill of full-line writes
+  // Mode-11 packets (written through the cache) into line-aligned buffers. A line that the PW writes completely (all strobes) is allocated
+  // without an HBM read; only a partial line (the packet tail, tkeep-trimmed) is filled. The AR count of the cache m_axi_mem is exact:
+  //   64*k bytes : one fill when 64*k is not a multiple of L (the last line is half written), none otherwise (always none at L = 64)
+  //   other sizes: one fill for the tail line (sizes 65, 127, 129, ... : exactly one per packet)
+  // Buffers 32 KB apart alias in the 32 KB cache (dirty victims are written back: AW traffic is expected, AR must stay at the number above).
+  longint unsigned fl_ar = 0;
+  if (EC) begin : g_fl_mon
+    always @(posedge axis_clk) if (axis_rstn && dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.m_axi_mem.ar_valid && dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.m_axi_mem.ar_ready) fl_ar++;
+  end
+  task automatic t_fullline();
+    int sizes [$] = '{64, 128, 192, 256, 512, 1024, 1536, 64*23, 65, 127, 129, 191, 257, 1025, 1471};
+    int npk = 0; longint unsigned a0; int exp_fill, tot_exp = 0; longint unsigned tot_got = 0;
+    pkt_t p;
+    bringup(0);
+    ring_cap = 4096; agent_check_hbm = 0;
+    for (int i = 0; i < NRX; i++) begin ring_addr[i] = alias_addr(32'h8100_0000, i); host_arm(RX_BASE, i, ring_addr[i], ring_cap, 1); end
+    start_agent(0);
+    foreach (sizes[i]) begin
+      p = mk_pkt(sizes[i], 3, 500 + i);
+      exp_fill = (sizes[i] % L) != 0 ? 1 : 0;
+      wait_cycles(400);
+      a0 = fl_ar;
+      sent_q.push_back(p); send_pkt(p); npk++;
+      wait_agent(npk, 400000, "fullline");
+      wait_cycles(600);
+      tot_exp += exp_fill; tot_got += fl_ar - a0;
+      if (fl_ar - a0 != exp_fill)
+        tb_err($sformatf("fullline: packet of %0d B (L=%0d): %0d cache HBM reads, expected %0d (full lines must not be refilled, the partial tail line exactly once)", sizes[i], L, fl_ar - a0, exp_fill));
+    end
+    stop_agent();
+    $display("FULLLINE: %0d packets, cache HBM ARs %0d (expected %0d)", npk, tot_got, tot_exp);
+  endtask
+
   // ---------------------------------------------------------------- stale mailbox GO across a lane reset (C6/D23)
   // Sequence: the host wrote GO (word0 = entry, word1 = 0xB007_0001) into the lane mailbox and the lane was reset before the CE
   // acknowledged it. desc_mem keeps its contents across the reset, but rtl_bram (CLR_WORDS) zeroes the mailbox (words 0..15) in the
   // 16 cycles after the reset release, stalling the memory port: the bootrom poll cannot see the stale GO. Checked:
   //  - the CE does not boot (no CE desc write, no payload fetch from HBM);
   //  - during the reset, non-zero backdoor patterns are written to all 16 mailbox words, the job word (byte 0x080) and the first
-  //    RX ring word (byte 0x800): afterwards the mailbox reads 0 and the other two words are unchanged (not cleared on purpose);
+  //    RX ring word (byte 0x400): afterwards the mailbox reads 0 and the other two words are unchanged (not cleared on purpose);
   //  - +drv_clear: the driver clear over AXI-L (all 1024 words) afterwards, as before (default off: it would wipe the job/RX words).
   task automatic t_stalego();
     string path; longint unsigned t_rel, t_done, t_ack = 0, t_pay = 0; logic [31:0] d, dh;
@@ -162,7 +201,7 @@
     for (int w = 0; w < 16; w++) dut.desc_mem.mem[w] = {32'hDEAD_0000 + w, 32'hBEEF_0000 + w};
     dut.desc_mem.mem[0]   = {MBOX_GO, 32'h8001_0000};   // word1 = GO, word0 = entry
     dut.desc_mem.mem[16]  = pat_job;                     // byte 0x080: job area
-    dut.desc_mem.mem[256] = pat_rx;                      // byte 0x800: RX ring
+    dut.desc_mem.mem[RX_BASE >> 3] = pat_rx;             // RX ring base (byte 0x400)
     @(posedge axis_clk); axis_rstn <= 1;
     @(posedge axil_clk); axil_rstn <= 1;
     t_rel = cyc_axis;
@@ -187,8 +226,8 @@
     end
     host.rd(32'h080, d); host.rd(32'h084, dh);
     if ({dh, d} !== pat_job) tb_err($sformatf("STALEGO: job word 0x080 = %h, expected %h (not part of the cleared mailbox)", {dh, d}, pat_job));
-    host.rd(32'h800, d); host.rd(32'h804, dh);
-    if ({dh, d} !== pat_rx) tb_err($sformatf("STALEGO: RX ring word 0x800 = %h, expected %h (not part of the cleared mailbox)", {dh, d}, pat_rx));
+    host.rd(RX_BASE, d); host.rd(RX_BASE + 32'd4, dh);
+    if ({dh, d} !== pat_rx) tb_err($sformatf("STALEGO: RX ring word 0x400 = %h, expected %h (not part of the cleared mailbox)", {dh, d}, pat_rx));
     if ($test$plusargs("drv_clear")) for (int a = 0; a < 4096; a += 4) host.wr(a, 32'h0);
     wait_cycles(5000);
     stop_mon = 1; @(posedge axis_clk);
