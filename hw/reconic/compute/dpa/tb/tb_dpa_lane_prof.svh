@@ -13,6 +13,7 @@
 // Report lines: "PROF[tag] <group>: key=value ..." (parsed by sim/dpa_profiling/plot_profile.py). Times in ns, cycles are 4 ns (axis) / core clock.
 
   `define PF_CF  `LCF
+  `define PF_CF_SCOPE dut.rx_cache[0].gen_cache.cache_axi_wrapper_instance.cache_subsystem_instance
   `define PF_DRAM dut.axim_dpa_to_dram[0]
   `define PF_DM  dut.pw_inst.dm_control_instance
 
@@ -256,6 +257,39 @@
   longint unsigned pf_cf_chk [3][2][3];        // owner, rw, 0 hit / 1 clean miss / 2 dirty miss (evict)
   longint unsigned pf_cf_rob_sum = 0, pf_cf_fill_sum = 0, pf_cf_wbo_sum = 0;
   longint unsigned pf_cf_rob_ne = 0, pf_cf_fill_ne = 0, pf_cf_wb_ne = 0;   // cycles with rob_cnt / fills_out / wb_out > 0
+  // lane cache v3 (uarch_cache_v3.md s11, s14): OOO mode is detected from the package (PF_OOO = cache_ss_pkg::CACHE_OOO_EN, no define needed; PF_HAS_OOO is not used).
+  // In OOO mode cache_filter's rob_cnt / fills_out / wb_out are tied to 0: the credit probes come from the scheduler
+  // (...cache_subsystem_instance.gen_ooo.cache_sched_ooo_instance), as do the v3 counters. The columns of cfdepth / cfocc keep their v2 meaning:
+  //   rob   = scheduler rob_cnt (admitted at S0, not yet granted: up to 2 less than the v2 view),
+  //   fills / wb = scheduler fills_adm / wb_adm (the v2 bookkeeping: S0 accept ... fill retire / B), same meaning as v2 fills_out / wb_out;
+  // the v3 AR-in-flight / write-backs-not-acked (scheduler fills_out / wb_out) and the queue occupancies / hit routing are reported in the cfv3 line.
+  // A pending hit (s2_phit) is a hit for the classes below.
+  localparam bit PF_OOO = cache_ss_pkg::CACHE_OOO_EN;
+  `define PF_SCH `PF_CF_SCOPE.gen_ooo.cache_sched_ooo_instance
+  logic [15:0] pf_rob, pf_fills, pf_wbo, pf_fills_ar, pf_wb_ar, pf_mq, pf_rh, pf_wh;
+  logic        pf_phit;
+  int unsigned pf_hc [7];                  // scheduler cnt_hit_{direct, hq, mq_phit, mq_id, mq_full, not_direct, mq_id_parked_pend} (cumulative)
+  if (EC) begin : gen_pf_probe
+    if (PF_OOO) begin : gen_ooo
+      assign pf_rob = 16'(`PF_SCH.rob_cnt); assign pf_fills = 16'(`PF_SCH.fills_adm); assign pf_wbo = 16'(`PF_SCH.wb_adm);
+      assign pf_fills_ar = 16'(`PF_SCH.fills_out); assign pf_wb_ar = 16'(`PF_SCH.wb_out);
+      assign pf_mq = 16'(`PF_SCH.mq_cnt); assign pf_rh = 16'(`PF_SCH.rh_cnt); assign pf_wh = 16'(`PF_SCH.wh_cnt);
+      assign pf_phit = `PF_CF.s2_phit;
+      assign pf_hc[0] = `PF_SCH.cnt_hit_direct; assign pf_hc[1] = `PF_SCH.cnt_hit_hq; assign pf_hc[2] = `PF_SCH.cnt_hit_mq_phit;
+      assign pf_hc[3] = `PF_SCH.cnt_hit_mq_id; assign pf_hc[4] = `PF_SCH.cnt_hit_mq_full; assign pf_hc[5] = `PF_SCH.cnt_hit_not_direct;
+      assign pf_hc[6] = `PF_SCH.cnt_hit_mq_id_parked_pend;
+    end else begin : gen_v2
+      assign pf_rob = 16'(`PF_CF.rob_cnt); assign pf_fills = 16'(`PF_CF.fills_out); assign pf_wbo = 16'(`PF_CF.wb_out);
+      assign pf_fills_ar = '0; assign pf_wb_ar = '0; assign pf_mq = '0; assign pf_rh = '0; assign pf_wh = '0; assign pf_phit = 1'b0;
+      for (genvar k = 0; k < 7; k++) begin : gen_hc0 assign pf_hc[k] = 0; end
+    end
+  end else begin : gen_pf_noec
+    assign pf_rob = '0; assign pf_fills = '0; assign pf_wbo = '0; assign pf_fills_ar = '0; assign pf_wb_ar = '0; assign pf_mq = '0; assign pf_rh = '0; assign pf_wh = '0; assign pf_phit = 1'b0;
+    for (genvar k = 0; k < 7; k++) begin : gen_hc0 assign pf_hc[k] = 0; end
+  end
+  `define PF_HITV (`PF_CF.s2_hit || pf_phit)
+  longint unsigned pf_cf_phit = 0, pf_cf_fadm_sum = 0, pf_cf_wadm_sum = 0, pf_cf_far_sum = 0, pf_cf_war_sum = 0, pf_cf_mq_sum = 0, pf_cf_rh_sum = 0, pf_cf_wh_sum = 0;
+  longint unsigned pf_hc_n [7] = '{default: 0}; int unsigned pf_hc_q [7];
   longint unsigned pf_cf_fill = 0, pf_cf_nofill = 0, pf_cf_vict = 0;       // lookups: fills issued, misses without fill (full-line write skip), dirty victims
   longint unsigned pf_cf_flush_cyc = 0, pf_cf_invv_cyc = 0, pf_cf_blk_inv = 0;
   // per-set use of the lane cache (CACHE_WAYS-way set associative, PF_NSET sets): lookups by owner (I$ / D$ / PW+PR), misses, distinct tags seen per set,
@@ -283,6 +317,8 @@
     for (int r = 0; r < 2; r++) begin for (int s = 0; s < 16; s++) pf_cf_occ[r][s] = 0; for (int h = 0; h < 4; h++) pf_ce_wait[r][h] = 0; end
     pf_cf_rob_sum = 0; pf_cf_fill_sum = 0; pf_cf_wbo_sum = 0; pf_cf_rob_ne = 0; pf_cf_fill_ne = 0; pf_cf_wb_ne = 0;
     pf_cf_fill = 0; pf_cf_nofill = 0; pf_cf_vict = 0;
+    pf_cf_phit = 0; pf_cf_fadm_sum = 0; pf_cf_wadm_sum = 0; pf_cf_far_sum = 0; pf_cf_war_sum = 0; pf_cf_mq_sum = 0; pf_cf_rh_sum = 0; pf_cf_wh_sum = 0;
+    for (int k = 0; k < 7; k++) pf_hc_n[k] = 0;
     for (int i = 0; i < PF_NSET; i++) begin for (int o = 0; o < 3; o++) pf_set_lk[o][i] = 0; pf_set_miss[i] = 0; pf_set_tags[i].delete(); for (int w = 0; w < cache_ss_pkg::CACHE_WAYS; w++) pf_set_way[i][w] = 0; end
     pf_cf_any = 0; pf_cf_flush_cyc = 0; pf_cf_invv_cyc = 0; pf_cf_blk_inv = 0;
     pf_hb_ar = 0; pf_hb_aw = 0; pf_hb_w = 0; pf_hb_r = 0; pf_hb_arst = 0; pf_hb_awst = 0; pf_hb_wst = 0; pf_hb_rst = 0; pf_hb_bhs = 0;
@@ -304,9 +340,7 @@
     if (!perf_run && pa_run_q) begin pa_t1 = $realtime; pa_tx_pk1 = txm.n_pkts; pa_tx_by1 = txm.n_bytes; pa_rx_pk1 = pkts_sent; end
   end
 
-  function automatic int pa_owner(logic [3:0] id);
-    return id[3] ? 2 : (id[2] ? 1 : 0);
-  endfunction
+  // pa_owner(cache input id): 0 CE I$, 1 CE D$, 2 PW/PR; defined with the ID map in tb_dpa_lane_perf.svh
 
   // v2 cache: "busy" = a lookup in S2 (one request per cycle, owner = s2_q.id); occupancy slots 1..8 now histogram rob_cnt (r1..r8 = 0, 1-3, 4-7, 8-15,
   // 16-31, 32-47, 48-63, 64) and fills_out (w1..w8 = 0, 1-3, 4-7, 8-11, 12-15, 16-23, 24-31, 32); cfocc keeps its key names.
@@ -323,25 +357,30 @@
       if (`PF_CF.accept) return pa_owner(`PF_CF.s0_req.id) == 2 ? 1 : 2;
       return 0;
     endfunction
+    always @(posedge axis_clk) for (int k = 0; k < 7; k++) pf_hc_q[k] <= pf_hc[k];
     always @(posedge axis_clk) if (perf_en && perf_run) begin
       automatic bit lk = `PF_CF.s2_v_q;
       automatic bit lw = `PF_CF.s2_q.is_wr;
       automatic int own = lk ? pa_owner(`PF_CF.s2_q.id) : 0;
-      pf_cf_occ[0][pf_bkt_rob(int'(`PF_CF.rob_cnt))]++; pf_cf_occ[1][pf_bkt_fill(int'(`PF_CF.fills_out))]++;
-      pf_cf_rob_sum += int'(`PF_CF.rob_cnt); pf_cf_fill_sum += int'(`PF_CF.fills_out); pf_cf_wbo_sum += int'(`PF_CF.wb_out);
-      if (`PF_CF.rob_cnt != 0) pf_cf_rob_ne++;
-      if (`PF_CF.fills_out != 0) pf_cf_fill_ne++;
-      if (`PF_CF.wb_out != 0) pf_cf_wb_ne++;
+      pf_cf_occ[0][pf_bkt_rob(int'(pf_rob))]++; pf_cf_occ[1][pf_bkt_fill(int'(pf_fills))]++;
+      pf_cf_rob_sum += int'(pf_rob); pf_cf_fill_sum += int'(pf_fills); pf_cf_wbo_sum += int'(pf_wbo);
+      if (lk && pf_phit) pf_cf_phit++;
+      pf_cf_far_sum += int'(pf_fills_ar); pf_cf_war_sum += int'(pf_wb_ar);
+      pf_cf_mq_sum += int'(pf_mq); pf_cf_rh_sum += int'(pf_rh); pf_cf_wh_sum += int'(pf_wh);
+      for (int k = 0; k < 7; k++) pf_hc_n[k] += longint'(pf_hc[k] - pf_hc_q[k]);
+      if (pf_rob != 0) pf_cf_rob_ne++;
+      if (pf_fills != 0) pf_cf_fill_ne++;
+      if (pf_wbo != 0) pf_cf_wb_ne++;
       if (lk) begin
-        if (`PF_CF.s2_fill) pf_cf_fill++; else if (!`PF_CF.s2_hit) pf_cf_nofill++;
+        if (`PF_CF.s2_fill) pf_cf_fill++; else if (!`PF_HITV) pf_cf_nofill++;
         if (`PF_CF.s2_vdirty) pf_cf_vict++;
         begin
           automatic int unsigned ix = int'(`PF_CF.s2_q.idx);
-          pf_set_lk[own][ix]++; if (!`PF_CF.s2_hit) pf_set_miss[ix]++; pf_set_tags[ix][int'(`PF_CF.s2_q.tag)] = 1;
+          pf_set_lk[own][ix]++; if (!`PF_HITV) pf_set_miss[ix]++; pf_set_tags[ix][int'(`PF_CF.s2_q.tag)] = 1;
           pf_set_way[ix][int'(`PF_CF.s2_way)]++;
         end
         pf_cf_any++; pf_cf_busy[own][lw ? 1 : 0]++;
-        pf_cf_chk[own][lw ? 1 : 0][`PF_CF.s2_hit ? 0 : (`PF_CF.s2_vdirty ? 2 : 1)]++;
+        pf_cf_chk[own][lw ? 1 : 0][`PF_HITV ? 0 : (`PF_CF.s2_vdirty ? 2 : 1)]++;
       end
       if (`PF_CF.tag_ram_state == 2'd2 || `PF_CF.tag_ram_state == 2'd3) pf_cf_flush_cyc++;
       if (`PF_CF.invalid_valid) pf_cf_invv_cyc++;
@@ -490,6 +529,12 @@
                tag, pf_cf_rob_sum/wc, pf_cf_fill_sum/wc, pf_cf_wbo_sum/wc, pf_cf_rob_ne/wc, pf_cf_fill_ne/wc, pf_cf_wb_ne/wc);
       $display("PROF[%s] cffill: fill=%0.3f nofill=%0.3f victim=%0.3f (per pkt: lookups that issue a line fill, misses without fill = full-line write skip, dirty victims = write-backs)",
                tag, real'(pf_cf_fill)/np, real'(pf_cf_nofill)/np, real'(pf_cf_vict)/np);
+      if (PF_OOO) begin
+        $display("PROF[%s] cfv3: phit=%0.3f fills_ar=%0.2f wb_ar=%0.2f mq_avg=%0.2f rh_avg=%0.2f wh_avg=%0.2f hit_direct=%0.3f hit_hq=%0.3f hit_mq_phit=%0.3f hit_mq_id=%0.3f hit_mq_full=%0.3f hit_mq_id_parked_pend=%0.3f hit_not_direct=%0.3f (phit = lookups that hit a pending line, per pkt, included in the hit class of cfchk; fills_ar / wb_ar = scheduler fills_out / wb_out: ARs in flight / write-backs not B-acked, average; mq / rh / wh = queue occupancy averages; hit_* = scheduler cnt_hit_* per pkt: direct = S3 direct path, hq = to RH/WH, mq_phit = to MQ because the line is pending, mq_id = to MQ behind a same-id miss, mq_full = to MQ because RH/WH was full, mq_id_parked_pend = id-parked and pending, not_direct = all hits that did not go direct)",
+                 tag, real'(pf_cf_phit)/np, pf_cf_far_sum/wc, pf_cf_war_sum/wc, pf_cf_mq_sum/wc, pf_cf_rh_sum/wc, pf_cf_wh_sum/wc,
+                 real'(pf_hc_n[0])/np, real'(pf_hc_n[1])/np, real'(pf_hc_n[2])/np, real'(pf_hc_n[3])/np, real'(pf_hc_n[4])/np, real'(pf_hc_n[6])/np, real'(pf_hc_n[5])/np);
+        $display("PROF[%s] cfadm: fills_adm=%0.2f wb_adm=%0.2f (average, v2-comparable: same as cfdepth fills / wb in OOO mode)", tag, pf_cf_fill_sum/wc, pf_cf_wbo_sum/wc);
+      end
       begin   // cfsets: how much of the cache the window touched (per-set table in cfsets_<tag>.txt)
         int t_all = 0, t_own [3] = '{0, 0, 0}, mt = 0, n90 = 0, fd, wu_max = 0; longint unsigned lk_sum = 0, acc = 0, ms = 0, ms_multi = 0; real tg_sum = 0, wu_sum = 0;
         longint unsigned lk_s [$];

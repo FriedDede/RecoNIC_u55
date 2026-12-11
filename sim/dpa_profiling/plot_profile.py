@@ -6,7 +6,7 @@ writes OUTDIR/profile.csv, summary.txt and PNG + SVG plots (light and *_dark var
   throughput_gbps, throughput_mpps   whole design and each subcomponent, sustained rate (solid) and busy-limited ceiling (dashed), vs packet size
   latency_e2e                        end-to-end latency avg / p99 (ns and cycles), unloaded (one packet in flight) and saturated
   latency_stages_ns / _cycles        stacked per-stage latency (avg) with the end-to-end p99 marked
-  ce_cycles                          CE core cycles per packet by cause (Profile 2)
+  ce_cycles, ce_cycles_m<mode>       CE core cycles per packet by cause (Profile 2), mode 3 unsuffixed, other modes _m<mode>
   p3_cycles, p3_refills              Profile 3: CE cycles per packet by cause, D$ refills by class/reason, per FLUSH_MODE and EC
   cache_v2                           lane cache (v2 pipelined cache_filter): lookups/pkt by outcome, ROB / fill / write-back credits in use, victims and fills per packet
 Failed or partial runs (verdict not TEST PASSED, no simulate.log, no PROF lines) never stop the plots: runs with PROF data are plotted, the others are skipped;
@@ -379,9 +379,9 @@ def cls_vals(g):
     return {"ret": ret, "rdhaz": g["ccls_rdhaz"], "dunc": g["ccls_dunc"], "dref": g["ccls_dref"], "iref": g["ccls_iref"], "other": other}
 
 
-def fig_ce_cycles(df, out, theme):
+def fig_ce_cycles(df, out, theme, mode=3):
     th = theme_rc(theme)
-    d = p2main(df)
+    d = p2main(df, mode)
     if d.empty:
         return
     Ls = sorted(d["L"].unique())
@@ -402,9 +402,9 @@ def fig_ce_cycles(df, out, theme):
         ax.set_title(f"L={int(L)} (saturated)")
         if i == 0:
             ax.legend(fontsize=7)
-    fig.suptitle(f"Where the CE spends its core cycles, per packet (each core cycle is counted in one class), {MODE_DESC[3]}\n{P2_DESC}; {L_DESC}", fontsize=9)
+    fig.suptitle(f"Where the CE spends its core cycles, per packet (each core cycle is counted in one class), {MODE_DESC.get(mode, f'mode {mode}')}\n{P2_DESC}; {L_DESC}", fontsize=9)
     fig.tight_layout(rect=(0, 0, 1, 0.88))
-    save(fig, out, "ce_cycles", theme)
+    save(fig, out, "ce_cycles" if mode == 3 else f"ce_cycles_m{mode}", theme)
 
 
 def fig_p3(df, out, theme):
@@ -605,10 +605,10 @@ def main():
             fig_throughput(dp, out, t, "gbps", m)
             fig_throughput(dp, out, t, "mpps", m)
             fig_cache(dp, out, t, m)
+            fig_ce_cycles(dp, out, t, m)
         fig_latency(dp, out, t)
         fig_stages(dp, out, t, "ns")
         fig_stages(dp, out, t, "cycles")
-        fig_ce_cycles(dp, out, t)
         fig_p3(dp, out, t)
     summary(df, out)
     print("written:", os.path.join(out, "profile.csv"), "and plots in", out)

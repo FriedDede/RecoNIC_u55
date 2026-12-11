@@ -17,13 +17,12 @@ module dpa_lane
   parameter AXIL_DATA_WIDTH  = 32,
   parameter AXIS_DATA_WIDTH  = 512,
   parameter AXIS_KEEP_WIDTH  = 64,
-  // 1: CE reaches DRAM through the cache, 0: cache bypassed
   parameter bit ENABLE_CACHE = 1'b1,
   parameter logic [3:0] LANE_ID = 4'b0
 ) (
   // register control interface
   AXI_LITE.Slave     s_axil_ctrl,   
-   // master AXI interface for device memory access
+  // master AXI interface for device memory access
   AXI_BUS.Master     m_axim_dram,
 
   // packet stream from the RX router (axis_aclk)

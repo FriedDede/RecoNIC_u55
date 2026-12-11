@@ -175,10 +175,17 @@
     else $display("[%0t] CHECK ok: AS6 same-set accepts %0d cycles apart (3 bubbles) over %0d pairs", $time, gmin, ng);
     // hit on way A while way B's fill is pending: the hit answers after the older miss (in order)
     hbm.rd_lat_min = 200; hbm.rd_lat_max = 200;
-    a = rd_nb(A(30, st, 0)); b = rd_nb(A(1 + (23 % WAYS), st, 0));      // b: the MRU line of the stream above (a hit for WAYS > 1)
+    // v2 / OOO_EN=0: the hit answers after the older miss (global order). v3: per id: the same id waits (F2), another id passes the miss (F1)
+    a = rd_nb(A(30, st, 0), 0, 6, 1, 1); b = rd_nb(A(1 + (23 % WAYS), st, 0), 0, 6, 1, 1);      // b: the MRU line of the stream above (a hit for WAYS > 1)
     wait_done(a); wait_done(b);
-    if (b.t_done < a.t_done) tb_err("AS6: hit overtook the older miss of the same set");
+    if (b.t_done < a.t_done) tb_err("AS6: hit of the miss's id overtook the older miss of the same set");
     quiesce();
+    if (OOO_EN && WAYS > 1) begin
+      a = rd_nb(A(31, st, 0), 0, 6, 1, 1); b = rd_nb(A(1 + (23 % WAYS), st, 0), 0, 6, 1, 2);    // other id, resident (non-pending) line of the set: passes the miss
+      wait_done(a); wait_done(b);
+      if (b.t_done >= a.t_done) tb_err("AS6: hit of another id did not pass the older miss of the same set (v3 F1)");
+      quiesce();
+    end
     // write X then read Z (other way) while X's fill is pending
     for (int v = 0; v < 3; v++) begin
       int s2 = S(17 + v);

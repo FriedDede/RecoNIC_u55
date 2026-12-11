@@ -26,6 +26,35 @@
   `define PF_VEX  `PF_CORE.i_vex
   `define PF_CLU  dut.compute_engine_instance
 
+  // ---- AXI ID map of the lane cache input (all widths from dpa_pkg, nothing hardcoded) ----
+  //   cache id (dpa_pkg::CacheIdWidth) = { cache_mux select bit, CE uncore id (dpa_pkg::ce_IdWidthToUncore) }; select 0 = CE (slave port 0), 1 = PW/PR (kvs_dma, ids 0)
+  //   CE uncore id = the CE crossbar's slave-port index (the port-select bits, prepended at the MSB):
+  //     CE_VEX : port 2*core + {0 I$, 1 D$}                              (VexRiscv ids are constant 0 and dropped, compute_engine_vex.sv)
+  //     CE_MINI: one port per core, I$ and D$ arbitrated inside the tile and remapped: not separable by id (decode reports every CE request as D$)
+  //     snitch : port 3*core + {0 core LSU, 1 FPU LSU, 2 I$}, then the core's own id bits (dpa_pkg::ce_IdWidthCore) below the port index
+  localparam int unsigned PF_CE_IDW = dpa_pkg::ce_IdWidthToUncore;
+  localparam int unsigned PF_CA_IDW = dpa_pkg::CacheIdWidth;
+  typedef logic [PF_CE_IDW-1:0] pf_ceid_t;
+  typedef logic [PF_CA_IDW-1:0] pf_caid_t;
+  // D$ of core 0 (the core the probes watch; PF_CORE = vex_cluster_gen[0].core_gen[0]) as CE uncore id and as cache input id
+  localparam pf_ceid_t PF_DC_CEID = pf_ceid_t'(1);
+  localparam pf_caid_t PF_DC_CAID = pf_caid_t'(PF_DC_CEID);
+  // owner of a cache input id: 0 CE I$, 1 CE D$, 2 PW/PR
+  function automatic int pa_owner(pf_caid_t id);
+    pf_ceid_t ce = id[PF_CE_IDW-1:0];
+    if (id[PF_CA_IDW-1]) return 2;
+`ifdef CE_VEX
+    return ce[0] ? 1 : 0;
+`elsif CE_MINI
+    return 1;
+`else
+    begin
+      automatic int unsigned port = int'(ce >> dpa_pkg::ce_IdWidthCore) % 3;
+      return (port == 2) ? 0 : 1;
+    end
+`endif
+  endfunction
+
   bit perf_en = 0;
   initial perf_en = $test$plusargs("perf");
   bit pf_ref_dbg = 0; int pf_ref_dbg_n = 0;   // +pfref: print the first refill / single-line flush events of the window
@@ -134,20 +163,20 @@
   end
 
   always @(posedge axis_clk) if (perf_en && rf_act) begin
-    if (ts_ok[1] && !ts_ok[2] && `PF_CLU.axi_dram[0].ar_valid && `PF_CLU.axi_dram[0].ar_ready && `PF_CLU.axi_dram[0].ar_id[2]) begin ts[2] = $realtime; ts_ok[2] = 1; end
-    if (ts_ok[2] && !ts_ok[3] && `PF_CLU.axi_cdc2out_dram[0].ar_valid && `PF_CLU.axi_cdc2out_dram[0].ar_ready && `PF_CLU.axi_cdc2out_dram[0].ar_id[2]) begin ts[3] = $realtime; ts_ok[3] = 1; end
-    if (ts_ok[3] && !ts_ok[4] && dut.axim_ce_to_cache[0].ar_valid && dut.axim_ce_to_cache[0].ar_ready && dut.axim_ce_to_cache[0].ar_id[2]) begin ts[4] = $realtime; ts_ok[4] = 1; end
-    if (ts_ok[4] && !ts_ok[5] && dut.axim_cmux_to_cache[0].ar_valid && dut.axim_cmux_to_cache[0].ar_ready && dut.axim_cmux_to_cache[0].ar_id == 4'b0100) begin ts[5] = $realtime; ts_ok[5] = 1; end
-    if (ts_ok[5] && !ts_ok[7] && dut.axim_cmux_to_cache[0].r_valid && dut.axim_cmux_to_cache[0].r_ready && dut.axim_cmux_to_cache[0].r_last && dut.axim_cmux_to_cache[0].r_id == 4'b0100) begin ts[7] = $realtime; ts_ok[7] = 1; end
-    if (ts_ok[7] && !ts_ok[8] && dut.axim_ce_to_cache[0].r_valid && dut.axim_ce_to_cache[0].r_ready && dut.axim_ce_to_cache[0].r_last && dut.axim_ce_to_cache[0].r_id[2]) begin ts[8] = $realtime; ts_ok[8] = 1; end
-    if (ts_ok[8] && !ts_ok[9] && `PF_CLU.axi_cdc2out_dram[0].r_valid && `PF_CLU.axi_cdc2out_dram[0].r_ready && `PF_CLU.axi_cdc2out_dram[0].r_last && `PF_CLU.axi_cdc2out_dram[0].r_id[2]) begin ts[9] = $realtime; ts_ok[9] = 1; end
-    if (ts_ok[9] && !ts_ok[10] && `PF_CLU.axi_dram[0].r_valid && `PF_CLU.axi_dram[0].r_ready && `PF_CLU.axi_dram[0].r_last && `PF_CLU.axi_dram[0].r_id[2]) begin ts[10] = $realtime; ts_ok[10] = 1; end
+    if (ts_ok[1] && !ts_ok[2] && `PF_CLU.axi_dram[0].ar_valid && `PF_CLU.axi_dram[0].ar_ready && `PF_CLU.axi_dram[0].ar_id == PF_DC_CEID) begin ts[2] = $realtime; ts_ok[2] = 1; end
+    if (ts_ok[2] && !ts_ok[3] && `PF_CLU.axi_cdc2out_dram[0].ar_valid && `PF_CLU.axi_cdc2out_dram[0].ar_ready && `PF_CLU.axi_cdc2out_dram[0].ar_id == PF_DC_CEID) begin ts[3] = $realtime; ts_ok[3] = 1; end
+    if (ts_ok[3] && !ts_ok[4] && dut.axim_ce_to_cache[0].ar_valid && dut.axim_ce_to_cache[0].ar_ready && dut.axim_ce_to_cache[0].ar_id == PF_DC_CEID) begin ts[4] = $realtime; ts_ok[4] = 1; end
+    if (ts_ok[4] && !ts_ok[5] && dut.axim_cmux_to_cache[0].ar_valid && dut.axim_cmux_to_cache[0].ar_ready && dut.axim_cmux_to_cache[0].ar_id == PF_DC_CAID) begin ts[5] = $realtime; ts_ok[5] = 1; end
+    if (ts_ok[5] && !ts_ok[7] && dut.axim_cmux_to_cache[0].r_valid && dut.axim_cmux_to_cache[0].r_ready && dut.axim_cmux_to_cache[0].r_last && dut.axim_cmux_to_cache[0].r_id == PF_DC_CAID) begin ts[7] = $realtime; ts_ok[7] = 1; end
+    if (ts_ok[7] && !ts_ok[8] && dut.axim_ce_to_cache[0].r_valid && dut.axim_ce_to_cache[0].r_ready && dut.axim_ce_to_cache[0].r_last && dut.axim_ce_to_cache[0].r_id == PF_DC_CEID) begin ts[8] = $realtime; ts_ok[8] = 1; end
+    if (ts_ok[8] && !ts_ok[9] && `PF_CLU.axi_cdc2out_dram[0].r_valid && `PF_CLU.axi_cdc2out_dram[0].r_ready && `PF_CLU.axi_cdc2out_dram[0].r_last && `PF_CLU.axi_cdc2out_dram[0].r_id == PF_DC_CEID) begin ts[9] = $realtime; ts_ok[9] = 1; end
+    if (ts_ok[9] && !ts_ok[10] && `PF_CLU.axi_dram[0].r_valid && `PF_CLU.axi_dram[0].r_ready && `PF_CLU.axi_dram[0].r_last && `PF_CLU.axi_dram[0].r_id == PF_DC_CEID) begin ts[10] = $realtime; ts_ok[10] = 1; end
   end
 
   // lane cache hit / miss decision for the D$ id (cache_filter S2 lookup: s2_v_q, s2_q.{is_wr,id}, s2_hit). Depends on cache_filter probes (cache_subsystem/doc/uarch_cache_v2.md s10).
   if (EC) begin : gen_pf_filter
     always @(posedge axis_clk) if (perf_en && rf_act && ts_ok[5] && !ts_ok[6]) begin
-      if (`LCF.s2_v_q && !`LCF.s2_q.is_wr && `LCF.s2_q.id == 4'b0100) begin
+      if (`LCF.s2_v_q && !`LCF.s2_q.is_wr && `LCF.s2_q.id == PF_DC_CAID) begin
         ts[6] = $realtime; ts_ok[6] = 1;
         rf_miss = !`LCF.s2_hit;
       end

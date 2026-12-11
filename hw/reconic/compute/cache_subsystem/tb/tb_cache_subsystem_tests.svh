@@ -148,15 +148,20 @@
   task automatic t_n4();
     txn ts[$];
     longint unsigned t0, t1;
+    // P4: >= N_MSHR-1 ARs outstanding; the 32 read misses reach at most 31 (N_MSHR > 32 sweep points), and the v3 write admission credit is N_WR = 16 partial write misses
+    int n4_cap = OOO_EN ? 32 : N_ROB;                                 // v2: the request queue (N_ROB) limits the fills in flight
+    int n4_need = ((N_MSHR < n4_cap) ? N_MSHR : n4_cap) - 1;
+    int n4_need_wr = (OOO_EN ? ((N_MSHR < N_WR) ? N_MSHR : N_WR) : ((N_MSHR < n4_cap) ? N_MSHR : n4_cap)) - 1;
+    int n4_waves = (N_MSHR >= 16) ? 1 : (16 + N_MSHR - 1) / N_MSHR;      // N_MSHR < 16: the 32 misses need more round trips
     hbm.rd_lat_min = 200; hbm.rd_lat_max = 200; cov_bp_sample();
     hbm.clr_max(); hb_snap(); t0 = cyc;
     for (int i = 0; i < 32; i++) ts.push_back(rd_nb(A(1 + i % 3, S(i * 3), 0)));
     wait_all(ts); t1 = cyc; quiesce();
     hb_expect("N4 32 read misses", 32, 0);
     $display("[%0t] N4: max HBM ARs outstanding %0d, 32 misses done in %0d cycles", $time, hbm.max_ar_out_seen, t1 - t0);
-    if (hbm.max_ar_out_seen < N_MSHR - 1) tb_err($sformatf("N4: only %0d ARs outstanding at the HBM (>= N_MSHR-1 expected with latency 200)", hbm.max_ar_out_seen));
+    if (hbm.max_ar_out_seen < n4_need) tb_err($sformatf("N4: only %0d ARs outstanding at the HBM (>= %0d expected with latency 200)", hbm.max_ar_out_seen, n4_need));
     if (hbm.max_ar_out_seen > N_MSHR) tb_err($sformatf("N4: %0d ARs outstanding > N_MSHR %0d", hbm.max_ar_out_seen, N_MSHR));
-    if (t1 - t0 > 200 + 64 * BPL + 250) tb_err($sformatf("N4: 32 misses took %0d cycles: the fills are serialized", t1 - t0));
+    if (t1 - t0 > n4_waves * (200 + 64 * BPL + 250)) tb_err($sformatf("N4: 32 misses took %0d cycles: the fills are serialized", t1 - t0));
     // 96 misses (more than N_MSHR): the outstanding count must stay <= N_MSHR, everything completes in order with the right data
     ts.delete(); hbm.clr_max(); hb_snap();
     for (int i = 0; i < 96; i++) ts.push_back(rd_nb(A(5 + i / NSET, S(i), 0)));    // distinct lines
@@ -168,30 +173,41 @@
     for (int i = 0; i < 32; i++) ts.push_back(wr_nb(A(40 + (i * 3 + 1) / NSET, S(i * 3 + 1), 0), 0, 6, 1, 3));     // 32 distinct lines
     wait_all(ts); quiesce();
     hb_expect("N4 32 partial write misses", 32, 0);
-    if (hbm.max_ar_out_seen < N_MSHR - 1) tb_err($sformatf("N4: write misses: only %0d ARs outstanding", hbm.max_ar_out_seen));
+    if (hbm.max_ar_out_seen < n4_need_wr) tb_err($sformatf("N4: write misses: only %0d ARs outstanding (>= %0d expected)", hbm.max_ar_out_seen, n4_need_wr));
     for (int i = 0; i < 32; i++) rdw(A(40 + (i * 3 + 1) / NSET, S(i * 3 + 1), 0));
   endtask
 
   // ================================================================ N5: miss then hits: order and wait
+  // v3: a hit of ANOTHER id completes before the older miss (F1); a hit of the miss's own id waits for it (F2).
+  // v2 / OOO_EN=0: every hit waits (global order). The ids are explicit so that both statements are exact.
   task automatic t_n5();
     txn m, hs[$];
     for (int i = 0; i < 8; i++) rdw(A(1, S(10 + i), 0));
     quiesce();
     hbm.rd_lat_min = 200; hbm.rd_lat_max = 200;
     hb_snap();
-    m = rd_nb(A(2, S(100), 0));
-    for (int i = 0; i < 8; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0)));
+    m = rd_nb(A(2, S(100), 0), 0, 6, 1, 1);
+    for (int i = 0; i < 8; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0), 0, 6, 1, OOO_EN ? 2 + (i % (IDN - 2)) : -1));   // OOO: ids other than the miss's
     wait_all(hs); wait_done(m); quiesce();
     hb_expect("N5 one miss, 8 hits", 1, 0);
-    foreach (hs[i]) if (hs[i].t_done < m.t_done) tb_err($sformatf("N5: hit %0d answered (cyc %0d) before the older miss (cyc %0d)", i, hs[i].t_done, m.t_done));
+    if (OOO_EN) foreach (hs[i]) begin if (hs[i].t_done >= m.t_done) tb_err($sformatf("N5: hit %0d of another id (cyc %0d) did not complete before the older miss (cyc %0d)", i, hs[i].t_done, m.t_done)); end
+    else        foreach (hs[i]) begin if (hs[i].t_done < m.t_done) tb_err($sformatf("N5: hit %0d answered (cyc %0d) before the older miss (cyc %0d)", i, hs[i].t_done, m.t_done)); end
     if (m.t_done - m.t_sub < 200) tb_err($sformatf("N5: the miss was answered after %0d cycles (< latency 200)", m.t_done - m.t_sub));
-    // hits, miss, hits, with the writes of the hits in between
+    // hits, miss, hits: the hits of the miss's id (1) wait for it in both versions
     hs.delete();
-    for (int i = 0; i < 4; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0)));
-    m = rd_nb(A(3, S(101), 0));
-    for (int i = 4; i < 8; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0)));
+    for (int i = 0; i < 4; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0), 0, 6, 1, 1));
+    m = rd_nb(A(3, S(101), 0), 0, 6, 1, 1);
+    for (int i = 4; i < 8; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0), 0, 6, 1, 1));
     wait_all(hs); wait_done(m); quiesce();
-    for (int i = 4; i < 8; i++) if (hs[i].t_done < m.t_done) tb_err($sformatf("N5b: hit %0d overtook the miss", i));
+    for (int i = 4; i < 8; i++) if (hs[i].t_done < m.t_done) tb_err($sformatf("N5b: hit %0d of the miss's id overtook the miss", i));
+    // N5c (OOO): the same hits with other ids pass the miss
+    if (OOO_EN) begin
+      hs.delete();
+      m = rd_nb(A(4, S(102), 0), 0, 6, 1, 1);
+      for (int i = 4; i < 8; i++) hs.push_back(rd_nb(A(1, S(10 + i), 0), 0, 6, 1, 2));
+      wait_all(hs); wait_done(m); quiesce();
+      foreach (hs[i]) if (hs[i].t_done >= m.t_done) tb_err($sformatf("N5c: hit %0d of another id did not pass the miss", i));
+    end
   endtask
 
   // ================================================================ N6: same set X then Z: the write-back carries X's data
@@ -284,9 +300,9 @@
     for (int k = 0; k < 32; k++) ts.push_back(rd_nb(A(WAYS + 1 + k / NSET, sb + k % NSET, 0)));
     // the fills wait behind the first write-back (sequence number 0 is also the "never written back" value of the set entries):
     // invalidate when a good part of the misses is in flight
-    begin int w = 0; while (hbm.ar_out < 12 && w < 800) begin @(posedge clk); w++; end end
+    begin int w = 0; while (hbm.ar_out < ((N_MSHR < 12) ? N_MSHR : 12) && w < 800) begin @(posedge clk); w++; end end
     inflight_at_start = hbm.ar_out + hbm.aw_pend;
-    if (inflight_at_start < 8) tb_err($sformatf("N9: precondition: only %0d HBM transactions in flight at the invalidation", inflight_at_start));
+    if (inflight_at_start < ((N_MSHR < 8) ? N_MSHR : 8)) tb_err($sformatf("N9: precondition: only %0d HBM transactions in flight at the invalidation", inflight_at_start));
     invalidate(ist, ien, c);
     done_cyc = cyc; aw_at_done = hbm.n_aw;
     if (hbm.ar_out != 0 || hbm.aw_pend != 0 || hbm.rdq.size() != 0 || hbm.bq.size() != 0)
@@ -686,7 +702,8 @@
     $display("[%0t] N15b: max fills_out %0d (HBM max AR outstanding %0d)", $time, max_fills, hbm.max_ar_out_seen);
     if (hbm.max_ar_out_seen > N_MSHR) tb_err("N15b: more than N_MSHR fills in flight");
 `ifndef NO_PROBES
-    if (max_fills != N_MSHR) tb_err($sformatf("N15b: fills_out reached %0d, expected the N_MSHR limit %0d with 100 misses", max_fills, N_MSHR));
+    // v2: exactly the limit. OOO: granted fills leave the S0 read credit (N_RD), so more than N_RD fills can be in flight: at least min(N_MSHR, N_RD), never more than N_MSHR
+    if (OOO_EN ? (max_fills < LIM_FILL || max_fills > N_MSHR) : (max_fills != LIM_FILL)) tb_err($sformatf("N15b: fills_out reached %0d, expected %s%0d with 100 misses (N_MSHR %0d)", max_fills, OOO_EN ? "[min(N_MSHR, N_RD), N_MSHR] from " : "the limit ", LIM_FILL, N_MSHR));
 `endif
     // (c) dirty victims with slow B: write-back credits exhausted
     hbm.rd_lat_min = 20; hbm.rd_lat_max = 20;
@@ -699,7 +716,7 @@
     wait_all(ts); ts.delete(); quiesce();
     $display("[%0t] N15c: max wb_out %0d (writes not acknowledged: max %0d)", $time, max_wbo, hbm.max_aw_pend_seen);
 `ifndef NO_PROBES
-    if (max_wbo != N_MSHR) tb_err($sformatf("N15c: wb_out reached %0d, expected the N_MSHR limit %0d with 100 dirty victims", max_wbo, N_MSHR));
+    if (max_wbo != LIM_WB) tb_err($sformatf("N15c: wb_out reached %0d, expected the limit %0d with 100 dirty victims (N_MSHR %0d)", max_wbo, LIM_WB, N_MSHR));
 `endif
     for (int i = 0; i < 100; i++) chk_hbm_line("N15c write-back data", A(4 + i / NSET, S(i), 0));
     // (d) writes with B blocked at the client: B FIFO / ROB fill

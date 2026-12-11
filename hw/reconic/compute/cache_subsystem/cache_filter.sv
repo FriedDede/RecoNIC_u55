@@ -18,13 +18,16 @@ module cache_filter #(
     parameter int unsigned CACHE_SIZE  = cache_ss_pkg::CACHE_SIZE,   // total data bytes (ways x sets x line), checked against the geometry
     parameter int unsigned N_MSHR      = 32,
     parameter int unsigned N_ROB       = 8,
+    parameter bit          OOO_EN      = 1'b0,              // 1: scheduler mode (doc/uarch_cache_v3.md §5), N_ROB unused
+    parameter int unsigned N_MQ        = 64,                // OOO only (sequence width)
+    parameter int unsigned SLOT_W      = 1,                 // OOO only: W slot index width
     localparam int unsigned L_SIZE_BITS = $clog2(DATA_WIDTH / 8),
     localparam int unsigned L_BEAT_BITS = OFFSET_BITS - L_SIZE_BITS,
     localparam int unsigned L_BB        = (L_BEAT_BITS < 1) ? 1 : L_BEAT_BITS,
     localparam int unsigned L_BPL       = 1 << L_BEAT_BITS,
     localparam int unsigned L_TB        = ADDR_WIDTH - OFFSET_BITS - INDEX_BITS,
     localparam int unsigned L_LINE_W    = ADDR_WIDTH - OFFSET_BITS,
-    localparam int unsigned L_SEQ_W     = $clog2(N_MSHR) + 2,
+    localparam int unsigned L_SEQ_W     = OOO_EN ? ($clog2(N_MQ + N_MSHR) + 1) : ($clog2(N_MSHR) + 2),
     localparam int unsigned L_WB        = $clog2(WAYS),
     localparam int unsigned L_WAYW      = (L_WB < 1) ? 1 : L_WB,
     localparam int unsigned L_RKW       = L_WAYW
@@ -81,7 +84,41 @@ module cache_filter #(
     input  logic                    invalid_valid,
     input  logic [ADDR_WIDTH-1:0]   invalid_address_start,
     input  logic [ADDR_WIDTH-1:0]   invalid_address_end,
-    output logic                    invalid_done
+    output logic                    invalid_done,
+
+    // ---------------- OOO only (doc/uarch_cache_v3.md §5, §7.0); tied off in v2 ----------------
+    input  logic                    s_axi_aruser,           // plast of the AR child
+    input  logic                    s_axi_awuser,           // plast of the AW child
+    input  logic [SLOT_W-1:0]       burst_slot,             // W slot of the burst at the winfo head
+    input  logic                    sched_init_done,
+    input  logic                    rd_ok,                  // read admission (scheduler, registered)
+    input  logic                    wr_ok,                  // write admission
+    input  logic                    sched_drained,          // scheduler idle (for invalidation)
+    input  logic [WAYS-1:0]         pend_s1,                // pending slot per way (cache_route, S1)
+    output logic [3:0][INDEX_BITS-1:0] lk1_set,             // S1 set replicas: 0,1 pend ways; 2 RH CAM; 3 WH CAM
+    output logic                    accept_ar,
+    output logic                    accept_aw,
+    output logic                    s2_is_wr,
+    output logic [ID_WIDTH-1:0]     s2_id,
+    output logic                    s3_v,
+    output logic                    s3_is_wr,
+    output logic                    s3_plast,
+    output logic [ID_WIDTH-1:0]     s3_id,
+    output logic [INDEX_BITS-1:0]   s3_set,
+    output logic [L_TB-1:0]         s3_tag,
+    output logic [L_TB-1:0]         s3_vtag,
+    output logic [L_WAYW-1:0]       s3_way,
+    output logic                    s3_hit,
+    output logic                    s3_phit,
+    output logic                    s3_fill,
+    output logic                    s3_fullw,
+    output logic                    s3_vd,
+    output logic                    s3_vp,
+    output logic [L_BB-1:0]         s3_lo,
+    output logic [L_BB-1:0]         s3_hi,
+    output logic [L_SEQ_W-1:0]      s3_k1,
+    output logic [L_SEQ_W-1:0]      s3_dec_b,
+    output logic [SLOT_W-1:0]       s3_wslot
 );
 
     // ---------------------------------------------------------
@@ -113,6 +150,8 @@ module cache_filter #(
         logic [L_BB-1:0]       lo;
         logic [L_BB-1:0]       hi;
         logic                  full;                // write covers the whole line, all strobes set
+        logic                  plast;               // OOO: last child of its parent
+        logic [SLOT_W-1:0]     wslot;               // OOO: W slot (writes)
     } stage_t;
 
     typedef struct packed {                         // S3 request (after the tag decision)
@@ -132,6 +171,11 @@ module cache_filter #(
         logic [WAYS-1:0]       sel;                 // one-hot of way
         logic [WAYS-1:0][L_RKW-1:0] rank;           // ranks read at S2
         logic [WAYS-1:0][WAYS-1:0]  lt;             // lt[i][j] = rank[i] < rank[j]
+        logic                  plast;               // OOO
+        logic [SLOT_W-1:0]     wslot;               // OOO
+        logic                  phit;                // OOO: tag match on a pending way
+        logic                  vp;                  // OOO: chosen victim way is pending
+        logic                  fullw;               // OOO: full-line write miss
     } s3_t;
 
     typedef struct packed {                         // AR queue entry
@@ -139,6 +183,7 @@ module cache_filter #(
         logic [ADDR_WIDTH-1:0] addr;
         logic [INDEX_BITS-1:0] set;                 // hashed set, computed at the push
         logic [L_BB-1:0]       len;
+        logic                  plast;               // OOO
     } arq_t;
 
     typedef struct packed {                         // AW queue entry
@@ -147,6 +192,7 @@ module cache_filter #(
         logic [INDEX_BITS-1:0] set;                 // hashed set, computed at the push
         logic [L_BB-1:0]       len;
         logic                  geom_full;           // line aligned, len == BPL-1, size == full beat
+        logic                  plast;               // OOO
     } awq_t;
 
     // READY stays 1: the lane testbench monitors tag_ram_state == 2'd1.
@@ -217,6 +263,9 @@ module cache_filter #(
     logic [L_TB-1:0]       s2_vtag;
     logic                  s2_hit_dirty;
     logic [WAYS-1:0][WAYS-1:0] s2_lt;
+    logic                  s2_phit, s2_fullw, s2_vp;          // OOO
+    logic [WAYS-1:0]       pend_s2_q;                         // OOO: pending slot per way at S2
+    logic [INDEX_BITS-1:0] s1_idx_rep_q [4];                  // OOO: S1 set replicas
     // S3 LRU update
     logic [WAYS-1:0]       s3_inc;
     logic [WAYS-1:0][L_RKW-1:0] s3_rank_new;
@@ -245,10 +294,11 @@ module cache_filter #(
         return INDEX_BITS'(cache_ss_pkg::cache_set_hash(32'(t), 16'(i), INDEX_BITS));
     endfunction
 
-    assign arq_in = '{id: s_axi_arid, addr: s_axi_araddr, set: f_set(s_axi_araddr), len: L_BB'(s_axi_arlen)};
+    assign arq_in = '{id: s_axi_arid, addr: s_axi_araddr, set: f_set(s_axi_araddr), len: L_BB'(s_axi_arlen),
+                      plast: s_axi_aruser};
     assign awq_in = '{id: s_axi_awid, addr: s_axi_awaddr, set: f_set(s_axi_awaddr), len: L_BB'(s_axi_awlen),
                       geom_full: (s_axi_awaddr[OFFSET_BITS-1:0] == '0) && (s_axi_awlen == 8'(L_BPL - 1))
-                                 && (s_axi_awsize == 3'(L_SIZE_BITS))};
+                                 && (s_axi_awsize == 3'(L_SIZE_BITS)), plast: s_axi_awuser};
 
     assign s_axi_arready = !arq_full;
     assign s_axi_awready = !awq_full;
@@ -278,11 +328,14 @@ module cache_filter #(
     assign blk_ar = (s1_v_q && s1_q.idx == arq_idx) || (s2_v_q && s2_q.idx == arq_idx) || (tag_wr_en_q && tag_wr_addr_q == arq_idx);
     assign blk_aw = (s1_v_q && s1_q.idx == awq_idx) || (s2_v_q && s2_q.idx == awq_idx) || (tag_wr_en_q && tag_wr_addr_q == awq_idx);
 
-    assign elig_ar = arq_hv && !blk_ar;
-    assign elig_aw = awq_hv && burst_avail && !blk_aw;
+    assign elig_ar = arq_hv && !blk_ar && (!OOO_EN || rd_ok);
+    assign elig_aw = awq_hv && burst_avail && !blk_aw && (!OOO_EN || wr_ok);
     assign pick_w  = elig_aw && (!elig_ar || prefer_w_q);
-    assign gate    = (tag_ram_state == READY) && !invalid_valid && rob_ok_q && fill_ok_q && wbc_ok_q;
+    assign gate    = (tag_ram_state == READY) && !invalid_valid
+                     && (OOO_EN ? sched_init_done : (rob_ok_q && fill_ok_q && wbc_ok_q));
     assign accept  = gate && (elig_ar || elig_aw);
+    assign accept_ar = accept && !pick_w;
+    assign accept_aw = accept && pick_w;
 
     assign arq_pop   = accept && !pick_w;
     assign awq_pop   = accept && pick_w;
@@ -292,11 +345,11 @@ module cache_filter #(
         if (pick_w) begin
             s0_req = '{is_wr: 1'b1, id: awq_h.id, tag: awq_h.addr[ADDR_WIDTH-1 -: L_TB], idx: awq_idx,
                        lo: f_beat(awq_h.addr), hi: f_beat(awq_h.addr) + awq_h.len,
-                       full: awq_h.geom_full && burst_full_head};
+                       full: awq_h.geom_full && burst_full_head, plast: awq_h.plast, wslot: burst_slot};
         end else begin
             s0_req = '{is_wr: 1'b0, id: arq_h.id, tag: arq_h.addr[ADDR_WIDTH-1 -: L_TB], idx: arq_idx,
                        lo: f_beat(arq_h.addr), hi: f_beat(arq_h.addr) + arq_h.len,
-                       full: 1'b0};
+                       full: 1'b0, plast: arq_h.plast, wslot: '0};
         end
     end
 
@@ -369,30 +422,72 @@ module cache_filter #(
         for (int w = 0; w < WAYS; w++) flush_hit_oh[w] = te[w].valid && (te[w].tag == fl_tag2_q);
     end
 
-    // S2 decision: hit way, else victim (lowest invalid way, else LRU way)
-    always_comb begin : s2_decide
-        s2_vtag = '0;
-        for (int w = 0; w < WAYS; w++) begin
-            s2_hit_oh[w] = te[w].valid && (te[w].tag == s2_q.tag);
-            inv_vec[w]   = !te[w].valid;
-            dirty_vec[w] = te[w].dirty;
-            lru_oh[w]    = (se.rank[w] == L_RKW'(WAYS - 1));
+    generate
+    if (!OOO_EN) begin : gen_v2_s2
+        always_comb begin : s2_decide
+            s2_vtag = '0;
+            for (int w = 0; w < WAYS; w++) begin
+                s2_hit_oh[w] = te[w].valid && (te[w].tag == s2_q.tag);
+                inv_vec[w]   = !te[w].valid;
+                dirty_vec[w] = te[w].dirty;
+                lru_oh[w]    = (se.rank[w] == L_RKW'(WAYS - 1));
+            end
+            any_inv  = |inv_vec;
+            inv_oh   = inv_vec & (~inv_vec + WAYS'(1));              // lowest set bit
+            vict_oh  = any_inv ? inv_oh : lru_oh;
+            for (int w = 0; w < WAYS; w++) if (vict_oh[w]) s2_vtag = s2_vtag | te[w].tag;
+            s2_hit       = |s2_hit_oh;
+            s2_sel_oh    = s2_hit ? s2_hit_oh : vict_oh;
+            s2_way       = f_enc(s2_sel_oh);
+            s2_vict_inv  = !s2_hit && any_inv;
+            s2_vdirty    = !s2_hit && !any_inv && |(lru_oh & dirty_vec);
+            s2_fill      = !s2_hit && !(s2_q.is_wr && s2_q.full);
+            s2_hit_dirty = |(s2_hit_oh & dirty_vec);
+            for (int i = 0; i < WAYS; i++) begin
+                for (int j = 0; j < WAYS; j++) s2_lt[i][j] = (i != j) && (se.rank[i] < se.rank[j]);
+            end
+            s2_phit  = 1'b0;
+            s2_fullw = 1'b0;
+            s2_vp    = 1'b0;
         end
-        any_inv  = |inv_vec;
-        inv_oh   = inv_vec & (~inv_vec + WAYS'(1));              // lowest set bit
-        vict_oh  = any_inv ? inv_oh : lru_oh;
-        for (int w = 0; w < WAYS; w++) if (vict_oh[w]) s2_vtag = s2_vtag | te[w].tag;
-        s2_hit       = |s2_hit_oh;
-        s2_sel_oh    = s2_hit ? s2_hit_oh : vict_oh;
-        s2_way       = f_enc(s2_sel_oh);
-        s2_vict_inv  = !s2_hit && any_inv;
-        s2_vdirty    = !s2_hit && !any_inv && |(lru_oh & dirty_vec);
-        s2_fill      = !s2_hit && !(s2_q.is_wr && s2_q.full);
-        s2_hit_dirty = |(s2_hit_oh & dirty_vec);
-        for (int i = 0; i < WAYS; i++) begin
-            for (int j = 0; j < WAYS; j++) s2_lt[i][j] = (i != j) && (se.rank[i] < se.rank[j]);
+    end else begin : gen_ooo_s2
+        // S2 decision (OOO, doc §5.3): a tag match on a pending way is a phit (no allocation, no fill, routed to MQ);
+        // the victim skips pending ways: invalid-first, else LRU among the non-pending ways, else the LRU way
+        always_comb begin : s2_decide_ooo
+            logic [WAYS-1:0] np, inv_np, inv_oh_np, lrunp_oh;
+            s2_vtag = '0;
+            for (int w = 0; w < WAYS; w++) begin
+                s2_hit_oh[w] = te[w].valid && (te[w].tag == s2_q.tag);
+                inv_vec[w]   = !te[w].valid;
+                dirty_vec[w] = te[w].dirty;
+                lru_oh[w]    = (se.rank[w] == L_RKW'(WAYS - 1));
+            end
+            for (int i = 0; i < WAYS; i++) begin
+                for (int j = 0; j < WAYS; j++) s2_lt[i][j] = (i != j) && (se.rank[i] < se.rank[j]);
+            end
+            np        = ~pend_s2_q;
+            inv_np    = inv_vec & np;
+            any_inv   = |inv_np;
+            inv_oh_np = inv_np & (~inv_np + WAYS'(1));
+            for (int w = 0; w < WAYS; w++) begin
+                lrunp_oh[w] = np[w];
+                for (int v = 0; v < WAYS; v++) if (v != w) lrunp_oh[w] = lrunp_oh[w] && (pend_s2_q[v] || s2_lt[v][w]);
+            end
+            vict_oh      = any_inv ? inv_oh_np : ((|np) ? lrunp_oh : lru_oh);
+            for (int w = 0; w < WAYS; w++) if (vict_oh[w]) s2_vtag = s2_vtag | te[w].tag;
+            s2_hit       = |s2_hit_oh;
+            s2_phit      = |(s2_hit_oh & pend_s2_q);
+            s2_sel_oh    = s2_hit ? s2_hit_oh : vict_oh;
+            s2_way       = f_enc(s2_sel_oh);
+            s2_vict_inv  = !s2_hit && any_inv;
+            s2_vdirty    = !s2_hit && |(vict_oh & dirty_vec);
+            s2_fill      = !s2_hit && !(s2_q.is_wr && s2_q.full);
+            s2_fullw     = !s2_hit && s2_q.is_wr && s2_q.full;
+            s2_vp        = |(vict_oh & pend_s2_q);
+            s2_hit_dirty = |(s2_hit_oh & dirty_vec);
         end
     end
+    endgenerate
 
     // S3: LRU / wbseq update (the selected way becomes MRU; the ways that were more recent age by one)
     always_comb begin : s3_lru
@@ -460,7 +555,8 @@ module cache_filter #(
     // ---------------------------------------------------------
     // Reset walk / invalidation walk
     // ---------------------------------------------------------
-    assign drained_cred = (rob_cred_q == L_RCW'(N_ROB)) && (fill_cred_q == L_MCW'(N_MSHR)) && (wbc_cred_q == L_MCW'(N_MSHR));
+    assign drained_cred = OOO_EN ? (sched_drained && !s1_v_q && !s2_v_q && !s3_v_q)
+                        : ((rob_cred_q == L_RCW'(N_ROB)) && (fill_cred_q == L_MCW'(N_MSHR)) && (wbc_cred_q == L_MCW'(N_MSHR)));
     assign drained      = drained_cred && !tag_wr_en_q;
 
     always_ff @(posedge aclk) begin : tag_update_logic
@@ -527,8 +623,49 @@ module cache_filter #(
         s2_q <= s1_q;
         s3_q <= '{is_wr: s2_q.is_wr, id: s2_q.id, tag: s2_q.tag, idx: s2_q.idx, lo: s2_q.lo, hi: s2_q.hi,
                   hit: s2_hit, fill: s2_fill, vdirty: s2_vdirty, vtag: s2_vtag, k1: se.wbseq, dec_b: wb_dec_ptr_q,
-                  way: s2_way, sel: s2_sel_oh, rank: se.rank, lt: s2_lt};
+                  way: s2_way, sel: s2_sel_oh, rank: se.rank, lt: s2_lt,
+                  plast: s2_q.plast, wslot: s2_q.wslot, phit: s2_phit, vp: s2_vp, fullw: s2_fullw};
     end
+
+    // OOO: S1 set replicas (fanout of the pend tables and the CAMs) and the S2 pending snapshot
+    always_ff @(posedge aclk) begin : s1_idx_rep_reg
+        for (int i = 0; i < 4; i++) s1_idx_rep_q[i] <= s0_req.idx;
+    end
+
+    generate
+    if (OOO_EN) begin : gen_ooo_pend
+        always_ff @(posedge aclk) begin : pend_s2_reg
+            if (!aresetn) pend_s2_q <= '0;
+            else          pend_s2_q <= pend_s1;
+        end
+    end else begin : gen_v2_pend
+        assign pend_s2_q = '0;
+    end
+    endgenerate
+
+    assign lk1_set = {s1_idx_rep_q[3], s1_idx_rep_q[2], s1_idx_rep_q[1], s1_idx_rep_q[0]};
+    assign s2_is_wr = s2_q.is_wr;
+    assign s2_id    = s2_q.id;
+
+    assign s3_v      = s3_v_q;
+    assign s3_is_wr  = s3_q.is_wr;
+    assign s3_plast  = s3_q.plast;
+    assign s3_id     = s3_q.id;
+    assign s3_set    = s3_q.idx;
+    assign s3_tag    = s3_q.tag;
+    assign s3_vtag   = s3_q.vtag;
+    assign s3_way    = s3_q.way;
+    assign s3_hit    = s3_q.hit;
+    assign s3_phit   = s3_q.phit;
+    assign s3_fill   = s3_q.fill;
+    assign s3_fullw  = s3_q.fullw;
+    assign s3_vd     = s3_q.vdirty;
+    assign s3_vp     = s3_q.vp;
+    assign s3_lo     = s3_q.lo;
+    assign s3_hi     = s3_q.hi;
+    assign s3_k1     = s3_q.k1;
+    assign s3_dec_b  = s3_q.dec_b;
+    assign s3_wslot  = s3_q.wslot;
 
     always_ff @(posedge aclk) begin : wb_dec_reg
         if (!aresetn)                     wb_dec_ptr_q <= '0;
@@ -566,38 +703,51 @@ module cache_filter #(
     //   fill: taken at S0, back at S3 if no fill is needed, else when the executor consumes the fill entry
     //   wbc:  taken at S0, back at S3 if no write-back is needed, else on the write-back's B
     // ---------------------------------------------------------
-    assign fill_give_s3 = s3_v_q && !s3_q.fill;
-    assign wbc_give_s3  = s3_v_q && !s3_q.vdirty;
+    generate
+    if (!OOO_EN) begin : gen_v2_cred
+        assign fill_give_s3 = s3_v_q && !s3_q.fill;
+        assign wbc_give_s3  = s3_v_q && !s3_q.vdirty;
 
-    assign rob_plus  = rob_cred_q  + L_RCW'(rob_retire);
-    assign fill_plus = fill_cred_q + L_MCW'(fill_give_s3) + L_MCW'(fill_retire);
-    assign wbc_plus  = wbc_cred_q  + L_MCW'(wbc_give_s3)  + L_MCW'(wb_done);
+        assign rob_plus  = rob_cred_q  + L_RCW'(rob_retire);
+        assign fill_plus = fill_cred_q + L_MCW'(fill_give_s3) + L_MCW'(fill_retire);
+        assign wbc_plus  = wbc_cred_q  + L_MCW'(wbc_give_s3)  + L_MCW'(wb_done);
 
-    always_ff @(posedge aclk) begin : credits
-        if (!aresetn) begin
-            rob_cred_q  <= L_RCW'(N_ROB);
-            fill_cred_q <= L_MCW'(N_MSHR);
-            wbc_cred_q  <= L_MCW'(N_MSHR);
-            rob_ok_q    <= 1'b1;
-            fill_ok_q   <= 1'b1;
-            wbc_ok_q    <= 1'b1;
-        end else begin
-            rob_cred_q  <= rob_plus  - L_RCW'(accept);
-            fill_cred_q <= fill_plus - L_MCW'(accept);
-            wbc_cred_q  <= wbc_plus  - L_MCW'(accept);
-            rob_ok_q    <= accept ? (rob_plus  >= L_RCW'(2)) : (rob_plus  >= L_RCW'(1));
-            fill_ok_q   <= accept ? (fill_plus >= L_MCW'(2)) : (fill_plus >= L_MCW'(1));
-            wbc_ok_q    <= accept ? (wbc_plus  >= L_MCW'(2)) : (wbc_plus  >= L_MCW'(1));
+        always_ff @(posedge aclk) begin : credits
+            if (!aresetn) begin
+                rob_cred_q  <= L_RCW'(N_ROB);
+                fill_cred_q <= L_MCW'(N_MSHR);
+                wbc_cred_q  <= L_MCW'(N_MSHR);
+                rob_ok_q    <= 1'b1;
+                fill_ok_q   <= 1'b1;
+                wbc_ok_q    <= 1'b1;
+            end else begin
+                rob_cred_q  <= rob_plus  - L_RCW'(accept);
+                fill_cred_q <= fill_plus - L_MCW'(accept);
+                wbc_cred_q  <= wbc_plus  - L_MCW'(accept);
+                rob_ok_q    <= accept ? (rob_plus  >= L_RCW'(2)) : (rob_plus  >= L_RCW'(1));
+                fill_ok_q   <= accept ? (fill_plus >= L_MCW'(2)) : (fill_plus >= L_MCW'(1));
+                wbc_ok_q    <= accept ? (wbc_plus  >= L_MCW'(2)) : (wbc_plus  >= L_MCW'(1));
+            end
         end
-    end
 
-    assign rob_cnt   = L_RCW'(N_ROB)  - rob_cred_q;
-    assign fills_out = L_MCW'(N_MSHR) - fill_cred_q;
-    assign wb_out    = L_MCW'(N_MSHR) - wbc_cred_q;
+        assign rob_cnt   = L_RCW'(N_ROB)  - rob_cred_q;
+        assign fills_out = L_MCW'(N_MSHR) - fill_cred_q;
+        assign wb_out    = L_MCW'(N_MSHR) - wbc_cred_q;
+    end else begin : gen_ooo_cred
+        // OOO: admission and resource credits live in cache_arscan_credits (cache_sched_ooo)
+        assign rob_ok_q  = 1'b1;
+        assign fill_ok_q = 1'b1;
+        assign wbc_ok_q  = 1'b1;
+        assign rob_cnt   = '0;
+        assign fills_out = '0;
+        assign wb_out    = '0;
+    end
+    endgenerate
 
 `ifndef SYNTHESIS
     initial begin
         assert (WAYS == 1 || WAYS == 2 || WAYS == 4 || WAYS == 8) else $fatal(1, "cache_filter: WAYS=%0d must be 1, 2, 4 or 8", WAYS);
+        assert (N_MSHR >= 2 && N_MSHR <= 64) else $fatal(1, "cache_filter: N_MSHR=%0d outside [2,64]", N_MSHR);
         // flush read-modify-write: pages that hash to the same set within 3 cycles (the write lands 3 cycles after the read) are
         // safe because they carry different tags: each one matches (and writes) only its own way, or none; one set is enough
         assert (NUM_SETS >= 2) else $fatal(1, "cache_filter: NUM_SETS=%0d < 2", NUM_SETS);
@@ -626,16 +776,16 @@ module cache_filter #(
         s2_v_q |-> $onehot0(s2_hit_oh) && $onehot(s2_sel_oh));
     a_rank_perm: assert property (@(posedge aclk) disable iff (!aresetn) s2_v_q |-> rank_perm_ok);
     a_no_dup_tag: assert property (@(posedge aclk) disable iff (!aresetn) s2_v_q |-> !dup_tag);
-    a_inv_first: assert property (@(posedge aclk) disable iff (!aresetn)
+    a_inv_first: assert property (@(posedge aclk) disable iff (!aresetn || OOO_EN)
         (s2_v_q && !s2_hit && any_inv) |-> !te[s2_way].valid);
     a_s3_wr_pending: assert property (@(posedge aclk) disable iff (!aresetn)
         s3_v_q |-> (tag_wr_en_q && tag_wr_addr_q == s3_q.idx));
     a_no_s3_rst: assert property (@(posedge aclk) disable iff (!aresetn) !(s3_v_q && tag_wr_rst_q));
     a_flush_onehot0: assert property (@(posedge aclk) disable iff (!aresetn) fl_v2_q |-> $onehot0(flush_hit_oh));
 
-    a_rob_cred_bound:  assert property (@(posedge aclk) disable iff (!aresetn) rob_cred_q  <= L_RCW'(N_ROB));
-    a_fill_cred_bound: assert property (@(posedge aclk) disable iff (!aresetn) fill_cred_q <= L_MCW'(N_MSHR));
-    a_wbc_cred_bound:  assert property (@(posedge aclk) disable iff (!aresetn) wbc_cred_q  <= L_MCW'(N_MSHR));
+    a_rob_cred_bound:  assert property (@(posedge aclk) disable iff (!aresetn || OOO_EN) rob_cred_q  <= L_RCW'(N_ROB));
+    a_fill_cred_bound: assert property (@(posedge aclk) disable iff (!aresetn || OOO_EN) fill_cred_q <= L_MCW'(N_MSHR));
+    a_wbc_cred_bound:  assert property (@(posedge aclk) disable iff (!aresetn || OOO_EN) wbc_cred_q  <= L_MCW'(N_MSHR));
     // the flush never runs with work in flight
     a_flush_drained:   assert property (@(posedge aclk) disable iff (!aresetn)
         (tag_ram_state == FLUSHING) |-> drained_cred);
@@ -648,9 +798,9 @@ module cache_filter #(
     a_awlen_in_line: assert property (@(posedge aclk) disable iff (!aresetn)
         (s_axi_awvalid && s_axi_awready) |-> (s_axi_awlen < 8'(L_BPL)));
     // a wait on the write-back sequence is only possible inside the outstanding window
-    a_wb_window: assert property (@(posedge aclk) disable iff (!aresetn)
+    a_wb_window: assert property (@(posedge aclk) disable iff (!aresetn || OOO_EN)
         s3_v_q |-> (L_SEQ_W'(s3_q.dec_b - wb_ack_ptr) <= L_SEQ_W'(N_MSHR)));
-    a_wb_wait_window: assert property (@(posedge aclk) disable iff (!aresetn)
+    a_wb_wait_window: assert property (@(posedge aclk) disable iff (!aresetn || OOO_EN)
         (s3_v_q && frq_wait_v) |-> (L_SEQ_W'(s3_q.k1 - wb_ack_ptr) < L_SEQ_W'(N_MSHR)));
 `endif
 

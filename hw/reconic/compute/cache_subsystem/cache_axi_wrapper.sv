@@ -96,6 +96,7 @@ module cache_axi_wrapper
         .ID_WIDTH    (ID_WIDTH),
         .LINE_BYTES  (CACHE_BLOCK_SIZE),
         .MAX_PARENTS (64),
+        .OOO_EN      (cache_ss_pkg::CACHE_OOO_EN),
         .axi_req_t   (split_req_t),
         .axi_resp_t  (split_resp_t)
     ) i_line_splitter (
@@ -165,6 +166,11 @@ module cache_axi_wrapper
         .s_axi_wlast   (s_split.w_last),
         .s_axi_wvalid  (s_split.w_valid),
         .s_axi_wready  (s_split.w_ready),
+
+        .s_axi_aruser  (s_split.ar_user),
+        .s_axi_awuser  (s_split.aw_user),
+        .s_axi_ruser   (s_split.r_user),
+        .s_axi_buser   (s_split.b_user),
 
         .s_axi_bid     (s_split.b_id),
         .s_axi_bresp   (s_split.b_resp),

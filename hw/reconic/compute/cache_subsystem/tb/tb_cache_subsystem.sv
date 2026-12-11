@@ -20,25 +20,52 @@ module tb_cache_subsystem;
 
   parameter int L = 64;
   parameter int WAYS = 4;                      // associativity of the DUT (1, 2, 4, 8); xmelab -defparam tb_cache_subsystem.WAYS
+  parameter int IDW  = 4;                      // AXI ID width of the wrapper ports (I1: CacheIdWidth 4 default, 2 with CE_VEX); xmelab -defparam tb_cache_subsystem.IDW
   localparam int OB   = $clog2(L);
   localparam int NSET = cache_ss_pkg::CACHE_SIZE / (L * WAYS);    // sets
   localparam int IB   = $clog2(NSET);
   localparam int TGB  = 32 - OB - IB;
   localparam int BPL  = L / 64;
   localparam int N_MSHR = cache_ss_pkg::CACHE_N_MSHR, N_ROB = cache_ss_pkg::CACHE_N_ROB;   // the DUT defaults
-
+  // OOO_EN of the DUT (uarch_cache_v3.md): the run script defines TB_HAS_OOO when cache_ss_pkg has CACHE_OOO_EN (then the value of the
+  // package is used, CACHE_OOO_EN_DEFAULT of -O included); a v2 RTL has none: OOO_EN = 0 and every OOO-only test is reported SKIPPED.
+`ifdef TB_HAS_OOO
+  localparam bit OOO_EN = (cache_ss_pkg::CACHE_OOO_EN != 0);
+`elsif TB_OOO_STUB
+  localparam bit OOO_EN = 1;       // compile / mechanics check of the OOO tests on a v2 RTL (probes are TB-local zeros): the OOO tests are expected to FAIL there
+`else
+  localparam bit OOO_EN = 0;
+`endif
+  localparam int IDN = 1 << IDW, HID = IDN - 1, WID = IDN - 2;     // number of ids; ids of the OOO tests for the hits / for other-id writes (distinct from the miss ids)
+  localparam int N_MQ = 64, N_HQ = 8, N_RD = 48, N_WR = 16;        // uarch_cache_v3.md section 1 (RTL pkg: CACHE_N_MQ / _N_HQ / _N_WR)
+  localparam int ROB_MAX = OOO_EN ? N_MQ : N_ROB;                  // upper bound of rob_cnt (v3: rd_cnt + wr_cnt <= 64)
+  // fills / write-backs that can be in flight at most (N_MSHR sweep points 2..64): v2 is also limited by its request queue (N_ROB = 16), v3 fills by the S0 read credit N_RD
+  localparam int LIM_FILL = OOO_EN ? ((N_MSHR < N_RD) ? N_MSHR : N_RD) : ((N_MSHR < N_ROB) ? N_MSHR : N_ROB);
+  localparam int LIM_WB   = N_MSHR;                                // measured: v2 reaches N_MSHR write-backs in flight at N_MSHR 32 / 64 too
 `ifndef NO_PROBES
   `define CFI dut.cache_subsystem_instance.cache_filter_instance
 `endif
   `define CSI dut.cache_subsystem_instance
+  // credit probes: in OOO mode the filter's rob_cnt / fills_out / wb_out are tied 0, the scheduler outputs carry them (uarch_cache_v3.md s11)
+`ifdef TB_HAS_OOO
+  `define V3_SCH  `CSI.gen_ooo.cache_sched_ooo_instance
+  `define V3_BEAT `CSI.gen_ooo.cache_beat_ooo_instance
+  `define PRB_ROB   `V3_SCH.rob_cnt
+  `define PRB_FILLS `V3_SCH.fills_out
+  `define PRB_WBO   `V3_SCH.wb_out
+`else
+  `define PRB_ROB   `CFI.rob_cnt
+  `define PRB_FILLS `CFI.fills_out
+  `define PRB_WBO   `CFI.wb_out
+`endif
 
   // ---------------------------------------------------------------- clock, reset, interfaces
   logic clk = 0;
   logic rstn = 0;
   always #2 clk = ~clk;                       // 250 MHz
 
-  AXI_BUS #(.AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(512), .AXI_ID_WIDTH(4), .AXI_USER_WIDTH(1)) s_axi ();
-  AXI_BUS #(.AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(512), .AXI_ID_WIDTH(4), .AXI_USER_WIDTH(1)) m_axi_mem ();
+  AXI_BUS #(.AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(512), .AXI_ID_WIDTH(IDW), .AXI_USER_WIDTH(1)) s_axi ();
+  AXI_BUS #(.AXI_ADDR_WIDTH(32), .AXI_DATA_WIDTH(512), .AXI_ID_WIDTH(IDW), .AXI_USER_WIDTH(1)) m_axi_mem ();
 
   logic        invalid_valid = 0;
   logic [31:0] invalid_address_start = 0, invalid_address_end = 0;
@@ -47,7 +74,7 @@ module tb_cache_subsystem;
   cache_axi_wrapper #(
     .ADDR_WIDTH       (32),
     .DATA_WIDTH       (512),
-    .ID_WIDTH         (4),
+    .ID_WIDTH         (IDW),
     .CACHE_SIZE       (cache_ss_pkg::CACHE_SIZE),
 `ifdef OLD_RTL
     .CACHE_BLOCK_SIZE (L)                  // pre-ways RTL (AS11 golden trace): direct mapped, no CACHE_WAYS parameter
@@ -66,10 +93,19 @@ module tb_cache_subsystem;
     .invalid_done          (invalid_done)
   );
 
-  tb_cache_hbm_model #(.L(L)) hbm (.clk(clk), .rstn(rstn), .s(m_axi_mem));
+  tb_cache_hbm_model #(.L(L), .ID_W(IDW)) hbm (.clk(clk), .rstn(rstn), .s(m_axi_mem));
 
   longint unsigned cyc = 0;
   always @(posedge clk) cyc <= cyc + 1;
+
+  // independent HBM-side order monitor (F7 / H8): an AR to a line with an AW and no B yet. Works on every RTL version.
+  // (cache_order_checker, with the S3 / grant event ports, is bound only when the v3 RTL exposes them: tb_cache_subsystem_ooo.svh, CACHE_ORDER_CHK_BIND)
+  cache_hbm_order_mon #(.L(L)) hbm_order_mon_inst (
+    .aclk(clk), .aresetn(rstn),
+    .m_ar_valid(m_axi_mem.ar_valid), .m_ar_ready(m_axi_mem.ar_ready), .m_ar_addr(m_axi_mem.ar_addr),
+    .m_aw_valid(m_axi_mem.aw_valid), .m_aw_ready(m_axi_mem.aw_ready), .m_aw_addr(m_axi_mem.aw_addr),
+    .m_b_valid(m_axi_mem.b_valid),   .m_b_ready(m_axi_mem.b_ready)
+  );
 
   // ---------------------------------------------------------------- geometry helpers
   // address with the given tag that maps to the PHYSICAL set `set` (index bits = set ^ fold(tag), cache_ss_pkg hash)
@@ -146,7 +182,7 @@ module tb_cache_subsystem;
     bit alt;                            // race read: the whole beat may also equal ex2 (the write came first)
     bit done, aw_hs, w_hs_done;
     int beats;
-    longint unsigned t_sub, t_done;
+    longint unsigned t_sub, t_done, t_acc;   // submit, completion (last R beat / B), AR / AW handshake at s_axi
     string nm;
   endclass
 
@@ -187,7 +223,7 @@ module tb_cache_subsystem;
   function automatic txn mk_wr(logic [31:0] addr, int len = 0, int size = 6, int burst = 1, int smode = 0, int id = -1);
     txn t = new;
     t.is_wr = 1; t.addr = addr; t.len = len; t.size = size; t.burst = burst;
-    t.id = (id < 0) ? 4'($urandom_range(15)) : 4'(id);
+    t.id = (id < 0) ? 4'($urandom_range((1 << IDW) - 1)) : 4'(id);
     calc_beats(t);
     t.wd = new[len + 1]; t.ws = new[len + 1];
     for (int i = 0; i <= len; i++) begin
@@ -206,13 +242,28 @@ module tb_cache_subsystem;
   function automatic txn mk_rd(logic [31:0] addr, int len = 0, int size = 6, int burst = 1, int id = -1);
     txn t = new;
     t.is_wr = 0; t.addr = addr; t.len = len; t.size = size; t.burst = burst;
-    t.id = (id < 0) ? 4'($urandom_range(15)) : 4'(id);
+    t.id = (id < 0) ? 4'($urandom_range((1 << IDW) - 1)) : 4'(id);
     calc_beats(t);
     return t;
   endfunction
 
   txn arq_c[$], awq_c[$], wq_c[$];     // driver queues
-  txn rexp[$], bexp[$];                // expected responses, in request order
+  // expected responses: per {id,dir} queues (F2: R in AR order and B in AW order of ONE id; different ids may complete in any order).
+  // rexp / bexp keep all outstanding requests in handshake order (counts, quiesce, N17); rq_id / bq_id are the checked queues.
+  txn rexp[$], bexp[$];
+  txn rq_id[32][$], bq_id[32][$];
+  txn r_last_t = null;                            // transaction of the previous accepted R beat (I4 check)
+  longint unsigned n_r_ooo = 0, n_b_ooo = 0;      // reads / writes completed while an older request of another id was outstanding
+  longint unsigned n_r_interleave = 0;            // R beats of a burst interleaved with another id at a line boundary (I4)
+  function automatic void exp_push_r(txn t); rexp.push_back(t); rq_id[int'(t.id)].push_back(t); endfunction
+  function automatic void exp_push_b(txn t); bexp.push_back(t); bq_id[int'(t.id)].push_back(t); endfunction
+  function automatic void exp_clear();
+    rexp.delete(); bexp.delete();
+    for (int i = 0; i < 32; i++) begin rq_id[i].delete(); bq_id[i].delete(); end
+  endfunction
+  function automatic void exp_retire(ref txn q[$], input txn t, ref longint unsigned nooo);   // removes t from the flat list, counts out-of-order completion
+    foreach (q[i]) if (q[i] == t) begin if (i != 0) nooo++; q.delete(i); break; end
+  endfunction
   int tid_next = 0;
 
   function automatic void snap_ex(txn t);
@@ -276,8 +327,8 @@ module tb_cache_subsystem;
       s_axi.ar_id <= t.id; s_axi.ar_addr <= t.addr; s_axi.ar_len <= 8'(t.len); s_axi.ar_size <= 3'(t.size); s_axi.ar_burst <= 2'(t.burst);
       s_axi.ar_valid <= 1;
       do @(posedge clk); while (!s_axi.ar_ready);
-      s_axi.ar_valid <= 0;
-      rexp.push_back(t);
+      s_axi.ar_valid <= 0; t.t_acc = cyc;
+      exp_push_r(t);
     end
   endtask
   task automatic aw_driver();
@@ -291,8 +342,8 @@ module tb_cache_subsystem;
       s_axi.aw_id <= t.id; s_axi.aw_addr <= t.addr; s_axi.aw_len <= 8'(t.len); s_axi.aw_size <= 3'(t.size); s_axi.aw_burst <= 2'(t.burst);
       s_axi.aw_valid <= 1;
       do @(posedge clk); while (!s_axi.aw_ready);
-      s_axi.aw_valid <= 0;
-      t.aw_hs = 1; bexp.push_back(t);
+      s_axi.aw_valid <= 0; t.t_acc = cyc;
+      t.aw_hs = 1; exp_push_b(t);
     end
   endtask
   task automatic w_driver();
@@ -321,7 +372,7 @@ module tb_cache_subsystem;
     if (p_aw != null) begin p_aw.kill(); p_aw = null; end
     if (p_w  != null) begin p_w.kill();  p_w  = null; end
     client_idle_signals();
-    arq_c.delete(); awq_c.delete(); wq_c.delete(); rexp.delete(); bexp.delete();
+    arq_c.delete(); awq_c.delete(); wq_c.delete(); exp_clear(); r_last_t = null;
   endtask
   task automatic start_clients();
     fork ar_driver(); aw_driver(); w_driver(); join_none
@@ -360,10 +411,17 @@ module tb_cache_subsystem;
 
   task automatic chk_r();
     txn t;
+    int rid = int'(s_axi.r_id);
     n_r_beats++; lastr_cyc = cyc;
-    if (rexp.size() == 0) begin tb_err($sformatf("R beat without an outstanding AR (rid=%0h)", s_axi.r_id)); return; end
-    t = rexp[0];
-    if (s_axi.r_id !== t.id) tb_err($sformatf("R id %0h != AR id %0h (txn %0d addr %h)", s_axi.r_id, t.id, t.tid, t.addr));
+    if ($isunknown(s_axi.r_id) || rid >= (1 << IDW)) begin tb_err($sformatf("R id %0h is X or out of range", s_axi.r_id)); return; end
+    if (rq_id[rid].size() == 0) begin tb_err($sformatf("R beat of id %0h without an outstanding AR of that id", s_axi.r_id)); return; end
+    t = rq_id[rid][0];                              // the oldest outstanding AR of this id
+    // I4: another burst may start / resume only at a line boundary of the one that was interrupted (full-size INCR bursts: one child = one line)
+    if (r_last_t != null && r_last_t != t && !r_last_t.done && r_last_t.burst == 1 && r_last_t.size == 6) begin
+      if (line_of(r_last_t.baddr[r_last_t.beats - 1]) == line_of(r_last_t.baddr[r_last_t.beats]))
+        tb_err($sformatf("R interleave inside a line: id %0h burst (txn %0d addr %h) interrupted after beat %0d by id %0h", r_last_t.id, r_last_t.tid, r_last_t.addr, r_last_t.beats, s_axi.r_id));
+      else n_r_interleave++;
+    end
     if (s_axi.r_resp !== 2'b00) tb_err($sformatf("R resp %0d (txn %0d addr %h)", s_axi.r_resp, t.tid, t.addr));
     if (s_axi.r_last !== (t.beats == t.len)) tb_err($sformatf("RLAST=%b at beat %0d of %0d (txn %0d addr %h)", s_axi.r_last, t.beats, t.len + 1, t.tid, t.addr));
     if (t.beats <= t.len) begin
@@ -380,17 +438,20 @@ module tb_cache_subsystem;
       end
     end
     t.beats++;
+    r_last_t = t;
     if (s_axi.r_last || t.beats > t.len) begin
       if (t.beats != t.len + 1) tb_err($sformatf("read txn %0d addr %h ended after %0d beats, expected %0d", t.tid, t.addr, t.beats, t.len + 1));
-      void'(rexp.pop_front()); t.done = 1; t.t_done = cyc;
+      void'(rq_id[rid].pop_front()); exp_retire(rexp, t, n_r_ooo); t.done = 1; t.t_done = cyc;
     end
   endtask
   task automatic chk_b();
     txn t;
+    int bid = int'(s_axi.b_id);
     n_b_resp++; lastb_cyc = cyc;
-    if (bexp.size() == 0) begin tb_err($sformatf("B response without an outstanding AW (bid=%0h)", s_axi.b_id)); return; end
-    t = bexp.pop_front();
-    if (s_axi.b_id !== t.id) tb_err($sformatf("B id %0h != AW id %0h (txn %0d addr %h)", s_axi.b_id, t.id, t.tid, t.addr));
+    if ($isunknown(s_axi.b_id) || bid >= (1 << IDW)) begin tb_err($sformatf("B id %0h is X or out of range", s_axi.b_id)); return; end
+    if (bq_id[bid].size() == 0) begin tb_err($sformatf("B response of id %0h without an outstanding AW of that id", s_axi.b_id)); return; end
+    t = bq_id[bid].pop_front();                     // the oldest outstanding AW of this id
+    exp_retire(bexp, t, n_b_ooo);
     if (s_axi.b_resp !== 2'b00) tb_err($sformatf("B resp %0d (txn %0d addr %h)", s_axi.b_resp, t.tid, t.addr));
     if (!t.w_hs_done) tb_err($sformatf("B before the last W beat was accepted (txn %0d addr %h)", t.tid, t.addr));
     t.done = 1; t.t_done = cyc;
@@ -581,14 +642,14 @@ module tb_cache_subsystem;
   // internal probes (uarch_cache_v2.md s10): credits in bounds, flush only when drained, maxima for the exhaustion tests
   int max_rob = 0, max_fills = 0, max_wbo = 0;
   always @(posedge clk) if (rstn) begin
-    if (int'(`CFI.rob_cnt) > N_ROB) tb_err($sformatf("rob_cnt %0d > N_ROB %0d", `CFI.rob_cnt, N_ROB));
-    if (int'(`CFI.fills_out) > N_MSHR) tb_err($sformatf("fills_out %0d > N_MSHR %0d", `CFI.fills_out, N_MSHR));
-    if (int'(`CFI.wb_out) > N_MSHR) tb_err($sformatf("wb_out %0d > N_MSHR %0d", `CFI.wb_out, N_MSHR));
-    if (int'(`CFI.rob_cnt) > max_rob) max_rob = int'(`CFI.rob_cnt);
-    if (int'(`CFI.fills_out) > max_fills) max_fills = int'(`CFI.fills_out);
-    if (int'(`CFI.wb_out) > max_wbo) max_wbo = int'(`CFI.wb_out);
-    if (`CFI.tag_ram_state == 2'd2 && (`CFI.rob_cnt != 0 || `CFI.fills_out != 0 || `CFI.wb_out != 0))
-      tb_err($sformatf("FLUSHING while not drained (rob %0d fills %0d wb %0d)", `CFI.rob_cnt, `CFI.fills_out, `CFI.wb_out));
+    if (int'(`PRB_ROB) > ROB_MAX) tb_err($sformatf("rob_cnt %0d > %0d (%s)", `PRB_ROB, ROB_MAX, OOO_EN ? "N_MQ" : "N_ROB"));
+    if (int'(`PRB_FILLS) > N_MSHR) tb_err($sformatf("fills_out %0d > N_MSHR %0d", `PRB_FILLS, N_MSHR));
+    if (int'(`PRB_WBO) > N_MSHR) tb_err($sformatf("wb_out %0d > N_MSHR %0d", `PRB_WBO, N_MSHR));
+    if (int'(`PRB_ROB) > max_rob) max_rob = int'(`PRB_ROB);
+    if (int'(`PRB_FILLS) > max_fills) max_fills = int'(`PRB_FILLS);
+    if (int'(`PRB_WBO) > max_wbo) max_wbo = int'(`PRB_WBO);
+    if (`CFI.tag_ram_state == 2'd2 && (`PRB_ROB != 0 || `PRB_FILLS != 0 || `PRB_WBO != 0))
+      tb_err($sformatf("FLUSHING while not drained (rob %0d fills %0d wb %0d)", `PRB_ROB, `PRB_FILLS, `PRB_WBO));
   end
   task automatic clr_probe_max(); max_rob = 0; max_fills = 0; max_wbo = 0; endtask
 `else
@@ -626,5 +687,7 @@ module tb_cache_subsystem;
   `include "tb_cache_subsystem_cov.svh"
   `include "tb_cache_subsystem_tests.svh"
   `include "tb_cache_subsystem_as.svh"
+  `include "tb_cache_subsystem_ooo.svh"
+  `include "tb_cache_order_bind.svh"
   `include "tb_cache_subsystem_main.svh"
 endmodule

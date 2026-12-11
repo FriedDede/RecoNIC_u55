@@ -13,9 +13,12 @@ module cache_mem_if #(
     parameter int unsigned ID_WIDTH    = 4,
     parameter int unsigned OFFSET_BITS = 6,
     parameter int unsigned N_MSHR      = 32,
+    parameter bit          OOO_EN      = 1'b0,            // 1: sequence width of the OOO mode, BRAM FB/WBD above the threshold
+    parameter int unsigned N_MQ        = 64,              // OOO only (sequence width)
+    parameter int unsigned BUF_BRAM_TH = 64,              // OOO only: FB/WBD depth above which cache_bfifo is used
     localparam int unsigned L_BPL      = (1 << OFFSET_BITS) / (DATA_WIDTH / 8),
     localparam int unsigned L_LINE_W   = ADDR_WIDTH - OFFSET_BITS,
-    localparam int unsigned L_SEQ_W    = $clog2(N_MSHR) + 2
+    localparam int unsigned L_SEQ_W    = OOO_EN ? ($clog2(N_MQ + N_MSHR) + 1) : ($clog2(N_MSHR) + 2)
 )(
     input  logic                    aclk,
     input  logic                    aresetn,
@@ -74,7 +77,12 @@ module cache_mem_if #(
     input  logic                    wbd_push_valid,
     input  logic [DATA_WIDTH-1:0]   wbd_data,
     input  logic                    wbd_last,
-    output logic                    wbd_give
+    output logic                    wbd_give,
+
+    // ---------------- probes (OOO scheduler, cache_arscan_credits) ----------------
+    output logic                    frq_full_o,           // FRQ full (AR scan back-pressure)
+    output logic                    fb_push_o,            // FB beat written
+    output logic [$clog2(N_MSHR*L_BPL+1)-1:0] fb_cnt_o    // FB entries stored
 );
 
     localparam int unsigned L_FB_DEPTH = N_MSHR * L_BPL;
@@ -105,6 +113,8 @@ module cache_mem_if #(
         .head_valid(frq_hv), .head_data(frq_head), .pop(frq_pop),
         .count(), .count_next()
     );
+
+    assign frq_full_o = frq_full;
 
     assign {frq_head_wait_v, frq_head_seq, frq_head_line} = frq_head;
 
@@ -143,12 +153,29 @@ module cache_mem_if #(
 
     assign fb_push = m_axi_mem_rvalid && rready_q;
 
-    cache_fifo #(.WIDTH(DATA_WIDTH), .DEPTH(L_FB_DEPTH)) fb_fifo_inst (
-        .aclk, .aresetn,
-        .push_valid(fb_push), .push_data(m_axi_mem_rdata), .full(fb_full),
-        .head_valid(fb_valid), .head_data(fb_data), .pop(fb_pop),
-        .count(fb_cnt), .count_next()
-    );
+    // FB storage: LUTRAM cache_fifo, or BRAM cache_bfifo in OOO mode above the threshold (doc §9)
+    localparam bit L_FB_BRAM = OOO_EN && (L_FB_DEPTH > BUF_BRAM_TH);
+
+    generate
+    if (L_FB_BRAM) begin : gen_fb_bram
+        cache_bfifo #(.WIDTH(DATA_WIDTH), .DEPTH(L_FB_DEPTH)) fb_fifo_inst (
+            .aclk, .aresetn,
+            .push_valid(fb_push), .push_data(m_axi_mem_rdata), .full(fb_full),
+            .head_valid(fb_valid), .head_data(fb_data), .pop(fb_pop),
+            .count(fb_cnt), .count_next()
+        );
+    end else begin : gen_fb_lut
+        cache_fifo #(.WIDTH(DATA_WIDTH), .DEPTH(L_FB_DEPTH)) fb_fifo_inst (
+            .aclk, .aresetn,
+            .push_valid(fb_push), .push_data(m_axi_mem_rdata), .full(fb_full),
+            .head_valid(fb_valid), .head_data(fb_data), .pop(fb_pop),
+            .count(fb_cnt), .count_next()
+        );
+    end
+    endgenerate
+
+    assign fb_push_o = fb_push;
+    assign fb_cnt_o  = fb_cnt;
 
     // registered ready with margin: ready for the next cycle only if two more beats fit
     always_ff @(posedge aclk) begin : rready_reg
@@ -177,12 +204,35 @@ module cache_mem_if #(
         .count(), .count_next()
     );
 
-    cache_fifo #(.WIDTH(DATA_WIDTH + 1), .DEPTH(N_MSHR * L_BPL)) wbd_fifo_inst (
-        .aclk, .aresetn,
-        .push_valid(wbd_push_valid), .push_data({wbd_last, wbd_data}), .full(wbd_full),
-        .head_valid(wbd_hv), .head_data(wbd_head), .pop(wbd_pop),
-        .count(), .count_next()
-    );
+    // WBD storage: LUTRAM cache_fifo, or BRAM cache_bfifo in OOO mode above the threshold (doc §9)
+    localparam bit L_WBD_BRAM = OOO_EN && (N_MSHR * L_BPL > BUF_BRAM_TH);
+
+    generate
+    if (L_WBD_BRAM) begin : gen_wbd_bram
+        cache_bfifo #(.WIDTH(DATA_WIDTH + 1), .DEPTH(N_MSHR * L_BPL)) wbd_fifo_inst (
+            .aclk, .aresetn,
+            .push_valid(wbd_push_valid), .push_data({wbd_last, wbd_data}), .full(wbd_full),
+            .head_valid(wbd_hv), .head_data(wbd_head), .pop(wbd_pop),
+            .count(), .count_next()
+        );
+    end else begin : gen_wbd_lut
+        cache_fifo #(.WIDTH(DATA_WIDTH + 1), .DEPTH(N_MSHR * L_BPL)) wbd_fifo_inst (
+            .aclk, .aresetn,
+            .push_valid(wbd_push_valid), .push_data({wbd_last, wbd_data}), .full(wbd_full),
+            .head_valid(wbd_hv), .head_data(wbd_head), .pop(wbd_pop),
+            .count(), .count_next()
+        );
+    end
+    endgenerate
+
+    // a line counts for the AW 3 cycles after its last beat in BRAM mode (the head shows 3 edges after the push)
+    logic [2:0] wl_dly_q;
+    logic       wl_push;
+    always_ff @(posedge aclk) begin : wl_delay
+        if (!aresetn) wl_dly_q <= '0;
+        else          wl_dly_q <= {wl_dly_q[1:0], wbd_push_valid && wbd_last};
+    end
+    assign wl_push = L_WBD_BRAM ? wl_dly_q[2] : (wbd_push_valid && wbd_last);
 
     assign aw_load  = wba_hv && (lines_avail_q != '0) && (!awvalid_q || m_axi_mem_awready);
     assign wba_pop  = aw_load;
@@ -217,7 +267,7 @@ module cache_mem_if #(
             lines_avail_q <= '0;
             w_allowed_q   <= '0;
         end else begin
-            case ({wbd_push_valid && wbd_last, aw_load})
+            case ({wl_push, aw_load})
                 2'b10:   lines_avail_q <= lines_avail_q + L_CNT_W'(1);
                 2'b01:   lines_avail_q <= lines_avail_q - L_CNT_W'(1);
                 default: ;
@@ -250,7 +300,7 @@ module cache_mem_if #(
         (m_axi_mem_bvalid && m_axi_mem_bready) |-> (m_axi_mem_bresp == 2'b00 || m_axi_mem_bresp == 2'b01));
     // outstanding write-backs stay inside the sequence window (inwin is unambiguous)
     a_wb_window:     assert property (@(posedge aclk) disable iff (!aresetn)
-        L_SEQ_W'(wb_dec_ptr - wb_ack_ptr_q) <= L_SEQ_W'(N_MSHR));
+        OOO_EN || L_SEQ_W'(wb_dec_ptr - wb_ack_ptr_q) <= L_SEQ_W'(N_MSHR));
     a_fb_no_overflow: assert property (@(posedge aclk) disable iff (!aresetn) fb_push |-> !fb_full);
 `endif
 

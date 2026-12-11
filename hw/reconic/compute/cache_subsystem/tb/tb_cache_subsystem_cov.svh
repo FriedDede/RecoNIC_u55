@@ -86,7 +86,7 @@
     cov_fsm.sample(int'(`CFI.tag_ram_state));
     if (rstn) begin
       if (`CFI.s2_v_q) cov_cache.sample(`CFI.s2_q.is_wr, `CFI.s2_hit, `CFI.s2_vdirty, `CFI.s2_fill);
-      cov_depth.sample(int'(`CFI.rob_cnt), int'(`CFI.fills_out), int'(`CFI.wb_out));
+      cov_depth.sample(int'(`PRB_ROB), int'(`PRB_FILLS), int'(`PRB_WBO));
     end
   end
 `endif

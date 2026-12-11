@@ -111,7 +111,7 @@ PYEOF
   CLKIP=$ROOT/sim/build/ip/xlnx_clk_gen_cluster   # Vivado-generated MMCM wrapper of the CE clock generator (sim flow output, read only)
   xmvlog -64bit -nocopyright -work work -vtimescale 1ns/1ps "$CLKIP/xlnx_clk_gen_cluster_clk_wiz.v" "$CLKIP/xlnx_clk_gen_cluster.v" -logfile clkip.log > /dev/null 2>&1
   xmvlog -64bit -nocopyright -sv -work work -vtimescale 1ns/1ps -define CE_VEX -define XCELIUM -define CACHE_WAYS_DEFAULT=$WAYS -define CACHE_INDEX_HASH_DEFAULT=$HASH "${COVC[@]}" -F fl/dpa_inc.f -F fl/dpa.f "${SRCS[@]}" \
-       "$HERE/dpa_tb_lib.sv" ${DPA_TB_EXTRA:-} -incdir "$HERE" "$HERE/$TOP.sv" "$VIVADO_DIR/data/verilog/src/glbl.v" -logfile compile.log > /dev/null 2>&1
+       "$HERE/dpa_tb_lib.sv" ${DPA_TB_EXTRA:-} -incdir "$HERE" -incdir "$ROOT/hw/reconic/compute/cache_subsystem" "$HERE/$TOP.sv" "$VIVADO_DIR/data/verilog/src/glbl.v" -logfile compile.log > /dev/null 2>&1
   grep -E '\*(E|F),' compile.log | head -20
   if grep -qE '\*(E|F),' compile.log || [[ ! -s compile.log ]]; then echo "compile FAILED ($CFGDIR/compile.log)"; exit 4; fi
   DEFP=(); for g in "${GOPTS[@]}"; do DEFP+=(-defparam "$TOP.$g"); done

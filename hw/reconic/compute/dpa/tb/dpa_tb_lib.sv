@@ -237,15 +237,15 @@ module dpa_hbm_model #(
     if ((s.aw_addr >> 12) != ((((s.aw_addr >> 6) + s.aw_len) << 6) + 63) >> 12)
       tb_err($sformatf("%s AW crosses 4KB addr=%h len=%0d", NAME, s.aw_addr, s.aw_len));
     chk_win(s.aw_addr, "AW");
-    // mem-side PW DMA drives {1, 4'b0}; cache side has bit4 = 0
-    if (s.aw_id[ID_W-1] && s.aw_id != 5'b10000) tb_err($sformatf("%s AW id=%b: bit4 set but not the mem-DMA id 10000", NAME, s.aw_id));
+    // mem-side PW DMA drives {1, zeros} (hbm_mux select bit = MSB of the bus ID, any width); the cache side has the MSB = 0
+    if (s.aw_id[$bits(s.aw_id)-1] && s.aw_id != {1'b1, {($bits(s.aw_id)-1){1'b0}}}) tb_err($sformatf("%s AW id=%b: MSB set but not the mem-DMA id {1,0..0}", NAME, s.aw_id));
   endtask
   task automatic chk_ar();
     if (!chk_en) return;
     if (s.ar_burst != 2'b01) tb_err($sformatf("%s AR burst=%0d addr=%h", NAME, s.ar_burst, s.ar_addr));
     if (s.ar_size != 3'd6 && !(narrow_ok && s.ar_size < 3'd6)) tb_err($sformatf("%s AR size=%0d addr=%h", NAME, s.ar_size, s.ar_addr));
     chk_win(s.ar_addr, "AR");
-    if (s.ar_id[ID_W-1]) tb_err($sformatf("%s AR id=%b: bit4 set (the mem-side DMA never reads)", NAME, s.ar_id));
+    if (s.ar_id[$bits(s.ar_id)-1]) tb_err($sformatf("%s AR id=%b: MSB set (the mem-side DMA never reads)", NAME, s.ar_id));
   endtask
   task automatic chk_win(logic [63:0] a, string w);
     if (a[63:35] != 0 || a[34:31] != LANE_ID[3:0])
@@ -254,7 +254,7 @@ module dpa_hbm_model #(
 
   // ---- AXI stability assertions (master -> model direction) ----
   logic p_awv, p_awr, p_wv, p_wr, p_arv, p_arr;
-  logic [63:0] p_awa, p_ara; logic [4:0] p_awi, p_ari; logic [7:0] p_awl, p_arl;
+  logic [63:0] p_awa, p_ara; logic [ID_W-1:0] p_awi, p_ari; logic [7:0] p_awl, p_arl;
   logic [511:0] p_wd; logic [63:0] p_ws; logic p_wl;
   always @(posedge clk) begin
     if (!rstn) begin p_awv <= 0; p_wv <= 0; p_arv <= 0; end
