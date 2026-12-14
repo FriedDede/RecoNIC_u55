@@ -11,6 +11,7 @@
 #                                   # Vivado IPs (build/ip), compute engine
 #                                   # bootrom and file lists, Python packages check
 #    make sim TC=write CE_CORE=mini   # riscv-mini (or snitch) compute engine instead of VexRiscv
+#    make sim TC=write CE_CORE=vex2   # VexiiRiscv compute engine
 #    make prepare_sim OVERWRITE=1   # regenerate all IPs from scratch
 #    make sim TC=write              # run a testcase (Questa, RDMA configuration)
 #    make sim TC=read_2rdma GUI=1
@@ -43,7 +44,7 @@ GUI        ?= 0
 ROCE       ?= 1
 # 1: regenerate every IP even if its scripts did not change
 OVERWRITE  ?= 0
-# RISC-V compute engine, cores from the riscv-cores submodule: vex, mini or snitch
+# RISC-V compute engine, cores from the riscv-cores submodule: vex, vex2, mini or snitch
 CE_CORE     ?= vex
 # compute engine clocks in MHz (cores, cluster crossbar), generated from the 250 MHz axis_aclk
 CE_FREQ_CORE    ?= 250
@@ -55,15 +56,19 @@ CE_BUILD_DIR = $(BUILD_DIR)/compute_engine
 # Optional bootrom.sv (module bootrom) for the compute engine.
 # Default: built from $(RISCV_CORES)/bootrom_u55 for CE_CORE
 BOOTROM_DIR ?=
-DPA_BOOTROM  = $(if $(BOOTROM_DIR),$(abspath $(BOOTROM_DIR))/bootrom.sv,$(CE_BUILD_DIR)/bootrom_$(CE_CORE)/bootrom.sv)
+# VexiiRiscv (vex2) runs the VexRiscv rv32im bootrom (sw/dpa/bootrom/vex)
+CE_BOOTROM_CORE = $(if $(filter vex2,$(CE_CORE)),vex,$(CE_CORE))
+DPA_BOOTROM  = $(if $(BOOTROM_DIR),$(abspath $(BOOTROM_DIR))/bootrom.sv,$(CE_BUILD_DIR)/bootrom_$(CE_BOOTROM_CORE)/bootrom.sv)
 # riscv-mini Tile, generated from chisel (sbt) by the riscv-cores Makefile
 CE_MINI_RTL  = $(CE_BUILD_DIR)/riscv_mini/Tile.sv
 # VexRiscvU55, generated from SpinalHDL (sbt) by the riscv-cores Makefile
 CE_VEX_RTL   = $(CE_BUILD_DIR)/vexriscv/VexRiscvU55.v
+# VexiiRiscvU55, generated from SpinalHDL (sbt) by the riscv-cores Makefile (its default VEX2_ARGS: dat2_rb_la)
+CE_VEX2_RTL  = $(CE_BUILD_DIR)/vexiiriscv/VexiiRiscvU55.v
 CE_DEPS      = $(DPA_BOOTROM) $(if $(filter mini,$(CE_CORE)),$(CE_MINI_RTL)) \
-               $(if $(filter vex,$(CE_CORE)),$(CE_VEX_RTL))
+               $(if $(filter vex,$(CE_CORE)),$(CE_VEX_RTL)) $(if $(filter vex2,$(CE_CORE)),$(CE_VEX2_RTL))
 # read by scripts/*_compile.do
-export CE_CORE DPA_BOOTROM CE_MINI_RTL CE_VEX_RTL
+export CE_CORE DPA_BOOTROM CE_MINI_RTL CE_VEX_RTL CE_VEX2_RTL
 
 # Everything the IPs are generated from (sim/tcl first, see gen_vivado_ip.tcl)
 IP_SRCS := $(wildcard $(SIM_DIR)/tcl/*.tcl) \
@@ -120,12 +125,19 @@ $(CE_VEX_RTL):
 	  { echo "ERROR: no VexRiscv sources, run: git submodule update --init --recursive hw/riscv-cores"; exit 1; }
 	$(MAKE) -C $(RISCV_CORES) BUILD_DIR=$(BUILD_DIR) $@
 
+# VexiiRiscvU55 (riscv-cores Makefile rule $(BUILD_DIR)/<run>/vexiiriscv/VexiiRiscvU55.v)
+$(CE_VEX2_RTL):
+	@test -f $(RISCV_CORES)/hw/cores/vex2/VexiiRiscv/build.sbt || \
+	  { echo "ERROR: no VexiiRiscv sources, run: git submodule update --init --recursive hw/riscv-cores"; exit 1; }
+	$(MAKE) -C $(RISCV_CORES) BUILD_DIR=$(BUILD_DIR) $@
+
 # also written by scripts/*_compile.do at every compilation, in the simulator
 # work directory $(BUILD_DIR)/$(SIM) (logs, libraries, waveforms, testcase data)
 dpa_filelist: ce
 	$(PYTHON) -I $(ROOT_DIR)/hw/reconic/compute/gen_ce_filelist.py -tool $(SIM) -o $(BUILD_DIR)/$(SIM) \
 	  -core $(CE_CORE) -bootrom $(DPA_BOOTROM) \
-	  $(if $(filter mini,$(CE_CORE)),-mini-rtl $(CE_MINI_RTL)) $(if $(filter vex,$(CE_CORE)),-vex-rtl $(CE_VEX_RTL))
+	  $(if $(filter mini,$(CE_CORE)),-mini-rtl $(CE_MINI_RTL)) $(if $(filter vex,$(CE_CORE)),-vex-rtl $(CE_VEX_RTL)) \
+	  $(if $(filter vex2,$(CE_CORE)),-vex2-rtl $(CE_VEX2_RTL))
 
 check_sim:
 ifeq ($(SIM),questasim)

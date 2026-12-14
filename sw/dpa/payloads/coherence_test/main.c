@@ -2,7 +2,8 @@
  * through the lane cache, transforms them in place and posts the packet on the TX ring.
  *
  * For every VALID RX entry (packet of `len` bytes at buf, any target_cache mode 00/01/11):
- *   1. flush the CE D$ (VexRiscv write-through D$, 32 B lines, not coherent with the PW),
+ *   1. invalidate the CE D$ lines of the packet (not coherent with the PW; ../../platform/dpa_dcache.h: VexRiscv write-through
+ *      32 B lines, VexiiRiscv (CE_VEX2) write-back 64 B lines),
  *   2. read all bytes, checksum  s1 += b; s2 += s1  (uint32 arithmetic, LE byte order)  chk = s2 ^ (s1 << 7) ^ len,
  *   3. write in place (order matters, the testbench model in tb_dpa_lane_tests.svh coh_xform replays it):
  *        word  buf[4..7]   = chk                      (header line)
@@ -10,7 +11,8 @@
  *        byte  buf[16..23] ^= 0x5A                    (read-modify-write, header line)
  *        for off in {63,127,255,511,1023} with off+1 < len: buf[off] ^= 0x11, buf[off+1] ^= 0x22  (line boundaries)
  *        buf[len/2] ^= 0xFF ; buf[len-1] = ~buf[len-1]                                            (middle, tail)
- *   4. read the touched bytes back (D$ hits), flush the D$, read them again through the cache: mismatch -> job err++
+ *   4. read the touched bytes back (D$ hits); VexiiRiscv: clean (write back) the written lines; invalidate them,
+ *      read them again through the lane cache: mismatch -> job err++ (on VexiiRiscv this checks the write-back)
  *   5. optional: read conf_lines lines that alias (same set, other tag) the packet's lines in the cache (CACHE_WAYS + 1 aliases per line)
  *      (read-miss evictions of dirty lines while the PW keeps writing),
  *   6. post TX (same buffer, len) on the next TX slot (RX 256 entries, TX 128: the TX slot is not the RX index, see tx_map;
@@ -20,6 +22,7 @@
  *   [5] err (CE) [6] handled (CE).  BUF(i) = base + (i % nbuf) * stride. base/stride are multiples of DPA_CACHE_LINE.
  */
 #include "dpa_desc_map.h"
+#include "dpa_dcache.h"
 
 #define JOB(n)     (((volatile uint32_t *)(DESC_BASE + DESC_JOB_OFFSET))[n])
 #define J_BASE     0
@@ -35,36 +38,31 @@
 
 static uint16_t tx_map[DESC_TX_RING_ENTRIES];     /* TX slot -> RX slot (RX 256 entries, TX 128: no index pairing) */
 
-/* VexRiscv D$ management instruction (funct3 = 101, rs1 = x0): invalidate the whole D$ */
-/* FLUSH_MODE (build-time, -DFLUSH_MODE=n): 
- * 1 = whole-D$ invalidate (rs1 = x0, 256 line walk),
- * 2 = single-line invalidate (rs1 = address, VexRiscv lineId = rs1 >> 5, index bits only) of exactly the lines the CE reads,
- * 0 = no flush (timing experiments only: the data is wrong). 
+/* FLUSH_MODE (build-time, -DFLUSH_MODE=n), D$ maintenance from dpa_dcache.h:
+ * 1 = whole-D$ invalidate (VexRiscv only: rs1 = x0, 256 line walk; VexiiRiscv has no whole-D$ invalidate),
+ * 2 = single-line operations on exactly the lines the CE reads (invalidate) and writes (VexiiRiscv: clean, then invalidate),
+ * 0 = no flush (timing experiments only: the data is wrong).
  * */
 #ifndef FLUSH_MODE
 #define FLUSH_MODE 2
 #endif
+#if FLUSH_MODE == 1 && !DPA_DC_HAS_INVAL_ALL
+#error "FLUSH_MODE=1 (whole-D$ invalidate) is not available on this core: use FLUSH_MODE=2"
+#endif
+#define DLINE DPA_DC_LINE
 
 static inline void dflush(void)
 {
 #if FLUSH_MODE == 1
-    __asm__ volatile (".word 0x0000500F" ::: "memory");
-#endif
-}
-
-/* single-line form: same encoding with the rs1 field set (i-type, opcode MISC-MEM 0x0F, funct3 5, rs1 = line address) */
-static inline void dflush_line(uint32_t a)
-{
-#if FLUSH_MODE == 2
-    __asm__ volatile (".insn i 0x0F, 5, x0, %0, 0" :: "r"(a) : "memory");
+    dpa_dc_inval_all();
 #endif
 }
 
 static inline void dflush_range(uint32_t a, uint32_t len)
 {
 #if FLUSH_MODE == 2
-    uint32_t e = (a + len + 31u) & ~31u;
-    for (a &= ~31u; a < e; a += 32u) dflush_line(a);
+    uint32_t e = (a + len + DLINE - 1u) & ~(DLINE - 1u);
+    for (a &= ~(DLINE - 1u); a < e; a += DLINE) dpa_dc_inval_line(a);
 #endif
 }
 
@@ -113,14 +111,25 @@ static void handle(uint32_t i, uint32_t len, uint32_t tx_slot)
     }
     offs[nt++] = len >> 1; offs[nt++] = len - 1u;
     for (k = 0; k < nt; k++) vals[k] = b8[offs[k]];
-    __asm__ volatile ("fence rw,rw" ::: "memory");
+#if FLUSH_MODE == 2 && DPA_DC_WRITE_BACK
+    /* write-back D$: write the modified lines to the lane cache (the PR reads them after the TX post); the fence below
+       waits for their B (dpa_dcache.h). The touched offsets are exactly the bytes written above. */
+    {
+        uint32_t last = 0xFFFFFFFFu, a;
+        for (k = 0; k < nt; k++) {
+            a = ((uint32_t)(uintptr_t)b8 + offs[k]) & ~(DLINE - 1u);
+            if (a != last) { dpa_dc_clean_line(a); last = a; }
+        }
+    }
+#endif
+    dpa_dc_sync();
     dflush();
 #if FLUSH_MODE == 2
     {
         uint32_t last = 0xFFFFFFFFu, a;
         for (k = 0; k < nt; k++) {
-            a = ((uint32_t)(uintptr_t)b8 + offs[k]) & ~31u;
-            if (a != last) { dflush_line(a); last = a; }
+            a = ((uint32_t)(uintptr_t)b8 + offs[k]) & ~(DLINE - 1u);
+            if (a != last) { dpa_dc_inval_line(a); last = a; }
         }
     }
 #endif

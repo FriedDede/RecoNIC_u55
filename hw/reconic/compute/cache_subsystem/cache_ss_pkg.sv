@@ -81,6 +81,8 @@ package cache_ss_pkg;
     // = dpa_pkg::ce_IdWidthToUncore (asserted in dpa_lane / compute_logic_wrapper): same CE define ladder, one core
 `ifdef CE_VEX
     localparam int unsigned IdWidth   = 1;
+`elsif CE_VEX2
+    localparam int unsigned IdWidth   = 2;
 `elsif CE_MINI
     localparam int unsigned IdWidth   = 2;
 `else

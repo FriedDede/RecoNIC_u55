@@ -21,15 +21,42 @@
 //   D$ refill   : dbus AR with len 3 (32 B line) from the CE in 0x8000_0000.. ; latency = AR valid first high -> R last at the core
 //   refill class: stack 0x8007_0000-0x8007_FFFF | payload image/globals 0x8001_0000-0x8001_FFFF | packet buffer >= 0x8010_0000
 //   hit / miss  : cache_filter S2 lookup of the D$ id (s2_hit); EC=0: no lane cache ('nc')
+// CE_VEX2 (VexiiRiscv, compute_engine_vex2): the probes watch the core-side buses of vex2_cd_wrapper: ibus (I$ refills), dbus (D$ refills,
+//   AR len 7 = 64 B line, and write-backs: write-back D$, so the stores themselves never reach the bus) and iobus (uncached accesses: desc_mem).
+//   D$ maintenance is Zicbom (sw/dpa/platform/dpa_dcache.h): flush op = an effective cbo in the L1 (LsuL1Plugin doCbm: inval of a present
+//   line or clean of a dirty one; no-op cbos are not counted), all of them single-line; flush stall = core cycles with no commit while a
+//   cbo's write-backs are pending (LsuPlugin cmbTrap: later loads / fences are replayed until their B).
 
+`ifdef CE_VEX2
+  `define PF_CORE dut.compute_engine_instance.vex2_cluster_gen[0].core_gen[0].i_vex2
+  `define PF_VEX  `PF_CORE.i_vex
+  `define PF_IBUS `PF_CORE.axi_ibus      // I$ refills
+  `define PF_DBUS `PF_CORE.axi_dbus      // D$ refills and write-backs
+  `define PF_UBUS `PF_CORE.axi_iobus     // uncached loads / stores
+  `define PF_CORE_CLK `PF_CORE.clk_core  // the clock the core runs on (cluster clock under SAME_CLOCK)
+  localparam string      PF_CORE_NAME  = "vex2";
+  localparam int         PF_DC_LB      = 6;      // D$ line: 64 B
+  localparam int         PF_DC_NSET    = 128;    // D$ sets (8 KiB direct mapped)
+  localparam logic [7:0] PF_REFILL_LEN = 8'd7;   // D$ refill burst: 8 x 64 bit
+`else
   `define PF_CORE dut.compute_engine_instance.vex_cluster_gen[0].core_gen[0].i_vex
   `define PF_VEX  `PF_CORE.i_vex
+  `define PF_IBUS `PF_CORE.axi_vex[0]    // I$ refills
+  `define PF_DBUS `PF_CORE.axi_vex[1]    // D$ refills, uncached loads, write-through stores
+  `define PF_UBUS `PF_CORE.axi_vex[1]
+  `define PF_CORE_CLK `PF_CORE.clk_core_i
+  localparam string      PF_CORE_NAME  = "vex";
+  localparam int         PF_DC_LB      = 5;      // D$ line: 32 B
+  localparam int         PF_DC_NSET    = 256;
+  localparam logic [7:0] PF_REFILL_LEN = 8'd3;   // D$ refill burst: 4 x 64 bit
+`endif
   `define PF_CLU  dut.compute_engine_instance
 
   // ---- AXI ID map of the lane cache input (all widths from dpa_pkg, nothing hardcoded) ----
   //   cache id (dpa_pkg::CacheIdWidth) = { cache_mux select bit, CE uncore id (dpa_pkg::ce_IdWidthToUncore) }; select 0 = CE (slave port 0), 1 = PW/PR (kvs_dma, ids 0)
   //   CE uncore id = the CE crossbar's slave-port index (the port-select bits, prepended at the MSB):
   //     CE_VEX : port 2*core + {0 I$, 1 D$}                              (VexRiscv ids are constant 0 and dropped, compute_engine_vex.sv)
+  //     CE_VEX2: port 3*core + {0 I$, 1 D$, 2 io}                        (VexiiRiscv ids are constant 0 and dropped, compute_engine_vex2.sv; io never reaches the cache)
   //     CE_MINI: one port per core, I$ and D$ arbitrated inside the tile and remapped: not separable by id (decode reports every CE request as D$)
   //     snitch : port 3*core + {0 core LSU, 1 FPU LSU, 2 I$}, then the core's own id bits (dpa_pkg::ce_IdWidthCore) below the port index
   localparam int unsigned PF_CE_IDW = dpa_pkg::ce_IdWidthToUncore;
@@ -45,6 +72,8 @@
     if (id[PF_CA_IDW-1]) return 2;
 `ifdef CE_VEX
     return ce[0] ? 1 : 0;
+`elsif CE_VEX2
+    return (int'(ce) % 3 == 0) ? 0 : 1;
 `elsif CE_MINI
     return 1;
 `else
@@ -62,7 +91,7 @@
   bit perf_run = 0;                      // steady-state window open
   logic pw_invalid_valid_q = 0;
   logic core_clk;
-  assign core_clk = `PF_CORE.clk_core_i;
+  assign core_clk = `PF_CORE_CLK;
   real core_period_ns = 0, core_t_last = 0;
   always @(posedge core_clk) begin
     if (perf_en && core_t_last != 0 && ($realtime - core_t_last > 1.0) && (core_period_ns == 0 || $realtime - core_t_last < core_period_ns)) core_period_ns = $realtime - core_t_last;   // min period seen (the MMCM locks after start)
@@ -97,6 +126,7 @@
   // ---------------------------------------------------------------- (a) flush stall, core cycles
   always @(posedge core_clk) if (perf_en && perf_run) begin
     pf_core_cyc++;
+`ifndef CE_VEX2
     if (`PF_VEX.io_cpu_flush_isStall) begin
       pf_stall_cyc++;
       if (`PF_VEX.dataCache_1_io_cpu_flush_payload_singleLine) pf_stall_single++; else pf_stall_whole++;
@@ -106,10 +136,14 @@
       if (pf_ref_dbg && pf_ref_dbg_n < 100 && `PF_VEX.dataCache_1_io_cpu_flush_payload_singleLine) $display("PFFL idx=%h t=%0.0f", `PF_VEX.dataCache_1_io_cpu_flush_payload_lineId, $realtime);
       if (`PF_VEX.dataCache_1_io_cpu_flush_payload_singleLine) pf_flush_ops_single++;
     end
+`else
+    if (`PF_VEX.PerformanceCounterPlugin_logic_commitCount == 0 && `PF_VEX.LsuPlugin_logic_onCtrl_cmbTrap_pending) begin pf_stall_cyc++; pf_stall_single++; end
+    if (`PF_VEX.LsuL1Plugin_logic_lsu_ctrl_doCbm && !`PF_VEX.execute_freeze_valid) begin pf_flush_ops++; pf_flush_ops_single++; end
+`endif
   end
 
   // ---------------------------------------------------------------- (b) D$ refill tracking: timestamps at the probe points
-  // single refill outstanding (the VexRiscv D$ is blocking); an overlap is counted in pf_ref_overlap
+  // single refill outstanding (the VexRiscv D$ is blocking; VexiiRiscv: lsuL1RefillCount = 1); an overlap is counted in pf_ref_overlap
   // ts[0] AR valid at core, [1] AR hs at core, [2] xbar out, [3] dram-side CDC out, [4] after upsizer+cut, [5] cache_mux out, [6] cache decision,
   // [7] R last cache_mux out, [8] R last after cut, [9] R last at CDC out (cluster side of the upsizer), [10] R last xbar out, [11] R last at core
   real    ts [0:11];
@@ -128,20 +162,24 @@
   real ia_t0; bit ia_seen = 0;
   always @(posedge core_clk) if (perf_en) begin
     // D$ AR
-    if (`PF_CORE.axi_vex[1].ar_valid && !rf_ar_seen && !rf_act) begin rf_t0 = $realtime; rf_ar_seen = 1; end
-    if (`PF_CORE.axi_vex[1].ar_valid && `PF_CORE.axi_vex[1].ar_ready) begin
-      if (`PF_CORE.axi_vex[1].ar_len == 8'd3 && `PF_CORE.axi_vex[1].ar_addr[31]) begin
+    if (`PF_DBUS.ar_valid && !rf_ar_seen && !rf_act) begin rf_t0 = $realtime; rf_ar_seen = 1; end
+    if (`PF_DBUS.ar_valid && `PF_DBUS.ar_ready) begin
+      if (`PF_DBUS.ar_len == PF_REFILL_LEN && `PF_DBUS.ar_addr[31]) begin
         if (rf_act && perf_run) pf_ref_overlap++;
         rf_act = 1; rf_miss = 0; rf_inv_ovl = pw_invalid_valid_q;
-        rf_addr = `PF_CORE.axi_vex[1].ar_addr;
+        rf_addr = `PF_DBUS.ar_addr;
         for (int k = 0; k < 12; k++) ts_ok[k] = 0;
         ts[0] = (rf_ar_seen ? rf_t0 : $realtime); ts[1] = $realtime; ts_ok[0] = 1; ts_ok[1] = 1;
       end else if (perf_run) pf_unc_rd++;
       rf_ar_seen = 0;
     end
-    if (`PF_CORE.axi_vex[1].aw_valid && `PF_CORE.axi_vex[1].aw_ready && perf_run) pf_dwr++;
+`ifdef CE_VEX2
+    if (`PF_UBUS.ar_valid && `PF_UBUS.ar_ready && perf_run) pf_unc_rd++;     // uncached loads: iobus
+`endif
+    // VexRiscv: write-through stores; VexiiRiscv: D$ write-backs
+    if (`PF_DBUS.aw_valid && `PF_DBUS.aw_ready && perf_run) pf_dwr++;
     // D$ R last
-    if (rf_act && `PF_CORE.axi_vex[1].r_valid && `PF_CORE.axi_vex[1].r_ready && `PF_CORE.axi_vex[1].r_last) begin
+    if (rf_act && `PF_DBUS.r_valid && `PF_DBUS.r_ready && `PF_DBUS.r_last) begin
       automatic int hm, ac; automatic real tt;
       ts[11] = $realtime; ts_ok[11] = 1; rf_act = 0;
       if (!ts_ok[6] && ts_ok[5]) begin ts[6] = ts[5]; ts_ok[6] = 1; end     // EC=0: no cache decision
@@ -155,8 +193,8 @@
       end
     end
     // I$ refills (count and latency)
-    if (`PF_CORE.axi_vex[0].ar_valid && !ia_seen) begin ia_t0 = $realtime; ia_seen = 1; end
-    if (`PF_CORE.axi_vex[0].r_valid && `PF_CORE.axi_vex[0].r_ready && `PF_CORE.axi_vex[0].r_last) begin
+    if (`PF_IBUS.ar_valid && !ia_seen) begin ia_t0 = $realtime; ia_seen = 1; end
+    if (`PF_IBUS.r_valid && `PF_IBUS.r_ready && `PF_IBUS.r_last) begin
       if (perf_run) begin pf_i_ref++; pf_i_ref_ns += $realtime - ia_t0; end
       ia_seen = 0;
     end
@@ -284,7 +322,7 @@
     $display("PERF[%s] refill : %0.1f D$ refills/packet (stack %0.1f, globals/payload %0.1f, packet buf %0.1f, other %0.1f), latency total %0.1f cycles/packet (stack %0.1f, globals %0.1f, pkt %0.1f), avg %0.1f cycles/refill; overlap %0d",
              tag, real'(nrefill) / np, real'(n_st) / np, real'(n_gl) / np, real'(n_pk) / np, real'(n_ot) / np, rtot / np / cp, rtot_stack / np / cp, rtot_glob / np / cp, rtot_pkt / np / cp,
              (nrefill > 0) ? rtot / nrefill / cp : 0.0, pf_ref_overlap);
-    $display("PERF[%s] other  : uncached rd %0.1f/pkt, D$ write-through stores %0.1f/pkt, I$ refills %0.2f/pkt (avg %0.1f cycles), core cycles not in flush stall / D$ refill %0.1f/pkt",
+    $display("PERF[%s] other  : uncached rd %0.1f/pkt, D$ write-through stores (vex2: write-backs) %0.1f/pkt, I$ refills %0.2f/pkt (avg %0.1f cycles), core cycles not in flush stall / D$ refill %0.1f/pkt",
              tag, real'(pf_unc_rd) / np, real'(pf_dwr) / np, real'(pf_i_ref) / np, (pf_i_ref > 0) ? pf_i_ref_ns / pf_i_ref / cp : 0.0, loop_cyc - real'(pf_stall_cyc) / np - rtot / np / cp);
     $display("PERF[%s] inval  : %0.2f events/pkt, %0.1f axis cycles/pkt (invalid_valid high -> done, %0.1f per event), PR AR blocked during inval %0.1f cyc/pkt, CE AR blocked during inval %0.1f cyc/pkt, refills overlapping an inval %0d, avg lat %0.1f (overlap) vs %0.1f (no overlap) cycles",
              tag, real'(pf_inv_n) / np, real'(pf_inv_cyc) / np, (pf_inv_n > 0) ? real'(pf_inv_cyc) / pf_inv_n : 0.0, real'(pf_pr_blk) / np, real'(pf_ce_ar_inv) / np,
@@ -336,7 +374,7 @@
     if (!pf_win_done) tb_err("perf: steady-state window never closed");
     else begin
       pf_report($sformatf("sz=%0d m=%0d win=%0d lat=%0d EC=%0d", sz, mm, win, hbm_lat, EC));
-      $display("PROF cfg: sz=%0d mode=%0d win=%0d hbm_lat=%0d ec=%0d L=%0d loop=%0d txbp=%0d fw=%s npkts=%0d skip=%0d wend=%0d", sz, mm, win, hbm_lat, EC, L, loopfw, txbp, loopfw ? "loop" : "coh", npk, pf_skip, pf_npk);
+      $display("PROF cfg: sz=%0d mode=%0d win=%0d hbm_lat=%0d ec=%0d L=%0d loop=%0d txbp=%0d fw=%s npkts=%0d skip=%0d wend=%0d core=%s", sz, mm, win, hbm_lat, EC, L, loopfw, txbp, loopfw ? "loop" : "coh", npk, pf_skip, pf_npk, PF_CORE_NAME);
       prof_report($sformatf("sz=%0d m=%0d win=%0d lat=%0d EC=%0d L=%0d", sz, mm, win, hbm_lat, EC, L), pf_npk - pf_skip);
     end
     $display("PERF start-up (axis cycles): first CE TX post %0d, second PR desc AR %0d, first TX beat %0d, sending done %0d", pf_c_post1, pf_c_prar1, pf_c_tx1, pf_c_sentN);

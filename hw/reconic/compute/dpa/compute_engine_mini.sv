@@ -21,6 +21,12 @@
 
 module compute_engine_mini
     import dpa_pkg::*;
+#(
+    // clock relation of the outputs to ref_clk (the instantiating lane's DESC_CLK_DOM_MODE / CACHE_CLK_DOM_MODE). With the cluster on
+    // ref_clk (CLUSTER_CLK_DOM_MODE = SAME_CLOCK), SAME_CLOCK replaces that output's axi_cdc with an axi_cut. ASYNC_CDC: axi_cdc.
+    parameter cd_mode DESC_CLK_DOM_MODE  = ASYNC_CDC,
+    parameter cd_mode CACHE_CLK_DOM_MODE = ASYNC_CDC
+)
 (
     input   logic ref_clk, // 250Mhz
     input   logic ref_areset_n,
@@ -45,6 +51,25 @@ localparam cd_mode CE_CLK_DOM_MODE = SAME_CLOCK;
 if (CE_CLK_DOM_MODE != ASYNC_CDC && CE_CLK_DOM_MODE != SAME_CLOCK) begin : gen_ce_clk_dom_mode_check
     $error("CE_CLK_DOM_MODE: only ASYNC_CDC and SAME_CLOCK are implemented");
 end
+
+// cluster clock domain mode. SAME_CLOCK: the cluster (crossbar, bootrom, clint) and every core run on ref_clk, no cluster_clk_gen
+// (no MMCM: CE_FREQ_CORE / CE_FREQ_CLUSTER must be the ref_clk frequency, scripts/Makefile check_ce_clocks); the core -> cluster CDC
+// is bypassed as well. ASYNC_CDC: one cluster_clk_gen per cluster, clocks generated from ref_clk.
+localparam cd_mode CLUSTER_CLK_DOM_MODE = SAME_CLOCK;
+if (CLUSTER_CLK_DOM_MODE != ASYNC_CDC && CLUSTER_CLK_DOM_MODE != SAME_CLOCK) begin : gen_cluster_clk_dom_mode_check
+    $error("CLUSTER_CLK_DOM_MODE: only ASYNC_CDC and SAME_CLOCK are implemented");
+end
+if (DESC_CLK_DOM_MODE != ASYNC_CDC && DESC_CLK_DOM_MODE != SAME_CLOCK) begin : gen_desc_clk_dom_mode_check
+    $error("DESC_CLK_DOM_MODE: only ASYNC_CDC and SAME_CLOCK are implemented");
+end
+if (CACHE_CLK_DOM_MODE != ASYNC_CDC && CACHE_CLK_DOM_MODE != SAME_CLOCK) begin : gen_cache_clk_dom_mode_check
+    $error("CACHE_CLK_DOM_MODE: only ASYNC_CDC and SAME_CLOCK are implemented");
+end
+localparam bit ClusterOnRef = (CLUSTER_CLK_DOM_MODE == SAME_CLOCK);
+localparam bit CoreOnCluster = (CE_CLK_DOM_MODE == SAME_CLOCK) || ClusterOnRef;     // core clock = cluster clock: no core CDC
+// an output CDC is removed only when both ends run on ref_clk
+localparam bit DescSameClock = ClusterOnRef && (DESC_CLK_DOM_MODE == SAME_CLOCK);
+localparam bit DramSameClock = ClusterOnRef && (CACHE_CLK_DOM_MODE == SAME_CLOCK);
 
 localparam CORE_NUMBER          = dpa_pkg::CORE_NUMBER       ;
 localparam CLUSTER_NUMBER       = dpa_pkg::CLUSTER_NUMBER    ;
@@ -141,25 +166,38 @@ logic [CLUSTER_NUMBER-1:0]                  clk_cluster, rst_cluster_n, cluster_
 // the logic is in reset until all the cluster plls lock and the reference reset is released
 assign ce_rst_async_n = ref_areset_n & (&cluster_locked);
 
+// Per-cluster reset. An output without CDC (DescSameClock / DramSameClock) connects the cluster directly to the desc_mem / cache logic,
+// whose input spill registers accept (and drop) a request while they are in reset: the cluster (cores included) is also held in reset by
+// that output's reset and leaves reset after it (rstgen). With a CDC, its destination half is in the output reset and nothing leaks.
+logic [CLUSTER_NUMBER-1:0] cluster_rst_async_n;
+
 // ---------------
 // Clusters
 // ---------------
 
 for ( genvar i=0; i<CLUSTER_NUMBER; ++i) begin  : mini_cluster_gen
 
-    // cluster clock generator: crossbar clock and one clock per core
-    cluster_clk_gen #(
-        .NumCores      ( CORE_NUMBER       )
-    ) i_cluster_clk_gen (
-        .clk_in1       ( ref_clk           ), // 250 Mhz ref clk
-        .reset         ( ~ref_areset_n     ),
-        .locked        ( cluster_locked[i] ),
-        .clk_cluster_o ( clk_cluster[i]    ),
-        .clk_core_o    ( clk_core[i]       )
-    );
+    if (ClusterOnRef) begin : gen_clk_ref
+        // cluster and cores on ref_clk, no clock generator
+        assign clk_cluster[i]    = ref_clk;
+        assign clk_core[i]       = {CORE_NUMBER{ref_clk}};
+        assign cluster_locked[i] = 1'b1;
+    end else begin : gen_clk_gen
+        // cluster clock generator: crossbar clock and one clock per core
+        cluster_clk_gen #(
+            .NumCores      ( CORE_NUMBER       )
+        ) i_cluster_clk_gen (
+            .clk_in1       ( ref_clk           ), // 250 Mhz ref clk
+            .reset         ( ~ref_areset_n     ),
+            .locked        ( cluster_locked[i] ),
+            .clk_cluster_o ( clk_cluster[i]    ),
+            .clk_core_o    ( clk_core[i]       )
+        );
+    end
+    assign cluster_rst_async_n[i] = ce_rst_async_n & (DescSameClock ? desc_axim_reset_n : 1'b1) & (DramSameClock ? dram_axim_reset_n[i] : 1'b1);
     rstgen i_rstgen_cluster (
         .clk_i        ( clk_cluster[i]     ),
-        .rst_ni       ( ce_rst_async_n     ),
+        .rst_ni       ( cluster_rst_async_n[i] ),
         .test_mode_i  ( '0                 ),
         .rst_no       ( rst_cluster_n[i]   ),
         .init_no      (                    ) // keep open
@@ -185,12 +223,12 @@ for ( genvar i=0; i<CLUSTER_NUMBER; ++i) begin  : mini_cluster_gen
             .AxiDataWidth   ( AxiDataWidth   ),
             .AxiUserWidth   ( AxiUserWidth   ),
             .AxiIdWidth     ( AxiIdWidthMini ),
-            .SAME_CLOCK     ( CE_CLK_DOM_MODE == SAME_CLOCK )
+            .SAME_CLOCK     ( CoreOnCluster )
         ) i_mini (
             .clk_core_i     ( clk_core[i][j]   ),
             .clk_cluster_i  ( clk_cluster[i]   ),
             .rst_cluster_ni ( rst_cluster_n[i] ),
-            .rst_ni         ( ce_rst_async_n   ),
+            .rst_ni         ( cluster_rst_async_n[i] ),
             .noc            ( axi_mini         )
         );
 
@@ -313,28 +351,44 @@ for ( genvar i=0; i<CLUSTER_NUMBER; ++i) begin  : mini_cluster_gen
 end : mini_cluster_gen
 
 // -----------------
-// OUTPUT CDC
+// OUTPUT CDC (axi_cut when the cluster and the output are both on ref_clk)
 // -----------------
 
 // clock domain conversion: cluster -> desc_mem, one per cluster
 for (genvar i = 0; i < DRAM_CH_NUMBER; i++) begin : desc_cdc
 
-    axi_cdc_intf #(
-      .AXI_ID_WIDTH   (AxiIdWidthToUncore),
-      .AXI_ADDR_WIDTH (AxiAddrWidth),
-      .AXI_DATA_WIDTH (AxiDataWidth),
-      .AXI_USER_WIDTH (AxiUserWidth),
-      .LOG_DEPTH(3),
-      .SYNC_STAGES(2)
-    ) axi_cdc_rv_desc (
-      .src_clk_i  (clk_cluster[i]),
-      .src_rst_ni (rst_cluster_n[i]),
-      .src        (axi_desc[i]),
+    if (DescSameClock) begin : gen_cut
+        // cluster and desc_mem side on ref_clk: no CDC, a register slice on every channel (cuts the combinational paths)
+        axi_cut_intf #(
+          .BYPASS     (1'b0),
+          .ADDR_WIDTH (AxiAddrWidth),
+          .DATA_WIDTH (AxiDataWidth),
+          .ID_WIDTH   (AxiIdWidthToUncore),
+          .USER_WIDTH (AxiUserWidth)
+        ) i_axi_cut (
+          .clk_i  (clk_cluster[i]),
+          .rst_ni (rst_cluster_n[i]),
+          .in     (axi_desc[i]),
+          .out    (axi_cdc2out_desc[i])
+        );
+    end else begin : gen_cdc
+        axi_cdc_intf #(
+          .AXI_ID_WIDTH   (AxiIdWidthToUncore),
+          .AXI_ADDR_WIDTH (AxiAddrWidth),
+          .AXI_DATA_WIDTH (AxiDataWidth),
+          .AXI_USER_WIDTH (AxiUserWidth),
+          .LOG_DEPTH(3),
+          .SYNC_STAGES(2)
+        ) axi_cdc_rv_desc (
+          .src_clk_i  (clk_cluster[i]),
+          .src_rst_ni (rst_cluster_n[i]),
+          .src        (axi_desc[i]),
 
-      .dst_clk_i  (desc_axim_clk),
-      .dst_rst_ni (desc_axim_reset_n),
-      .dst        (axi_cdc2out_desc[i])
-    );
+          .dst_clk_i  (desc_axim_clk),
+          .dst_rst_ni (desc_axim_reset_n),
+          .dst        (axi_cdc2out_desc[i])
+        );
+    end
 
     `AXI_ASSIGN_TO_REQ(m_axim_desc_req[i], axi_cdc2out_desc[i])
     `AXI_ASSIGN_FROM_RESP(axi_cdc2out_desc[i], m_axim_desc_resp[i])
@@ -343,22 +397,38 @@ end : desc_cdc
 // clock domain conversion: cluster -> dram, one per cluster
 for (genvar i = 0; i < DRAM_CH_NUMBER; i++) begin : dram_cdc
 
-    axi_cdc_intf #(
-      .AXI_ID_WIDTH   (AxiIdWidthToUncore),
-      .AXI_ADDR_WIDTH (AxiAddrWidth),
-      .AXI_DATA_WIDTH (AxiDataWidth),
-      .AXI_USER_WIDTH (AxiUserWidth),
-      .LOG_DEPTH(3),
-      .SYNC_STAGES(2)
-    ) axi_cdc_rv_mem (
-      .src_clk_i  (clk_cluster[i]),
-      .src_rst_ni (rst_cluster_n[i]),
-      .src        (axi_dram[i]),
+    if (DramSameClock) begin : gen_cut
+        // cluster and dram side on ref_clk: no CDC, a register slice on every channel (cuts the combinational paths)
+        axi_cut_intf #(
+          .BYPASS     (1'b0),
+          .ADDR_WIDTH (AxiAddrWidth),
+          .DATA_WIDTH (AxiDataWidth),
+          .ID_WIDTH   (AxiIdWidthToUncore),
+          .USER_WIDTH (AxiUserWidth)
+        ) i_axi_cut (
+          .clk_i  (clk_cluster[i]),
+          .rst_ni (rst_cluster_n[i]),
+          .in     (axi_dram[i]),
+          .out    (axi_cdc2out_dram[i])
+        );
+    end else begin : gen_cdc
+        axi_cdc_intf #(
+          .AXI_ID_WIDTH   (AxiIdWidthToUncore),
+          .AXI_ADDR_WIDTH (AxiAddrWidth),
+          .AXI_DATA_WIDTH (AxiDataWidth),
+          .AXI_USER_WIDTH (AxiUserWidth),
+          .LOG_DEPTH(3),
+          .SYNC_STAGES(2)
+        ) axi_cdc_rv_mem (
+          .src_clk_i  (clk_cluster[i]),
+          .src_rst_ni (rst_cluster_n[i]),
+          .src        (axi_dram[i]),
 
-      .dst_clk_i  (dram_axim_clk),
-      .dst_rst_ni (dram_axim_reset_n[i]),
-      .dst        (axi_cdc2out_dram[i])
-    );
+          .dst_clk_i  (dram_axim_clk),
+          .dst_rst_ni (dram_axim_reset_n[i]),
+          .dst        (axi_cdc2out_dram[i])
+        );
+    end
 
     `AXI_ASSIGN_TO_REQ(m_axim_dram_req[i], axi_cdc2out_dram[i])
     `AXI_ASSIGN_FROM_RESP(axi_cdc2out_dram[i], m_axim_dram_resp[i])

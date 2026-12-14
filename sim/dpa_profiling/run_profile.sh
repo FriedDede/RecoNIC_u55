@@ -12,6 +12,7 @@
 #   -S "1"         seeds (default "1"); every job is run for every seed
 #   -o DIR         output directory (default ./prof_out)
 #   -j N           parallel jobs (default 4)
+#   -C vex|vex2    compute engine core (default vex; vex2 = VexiiRiscv dat2_rb_la, compute_engine_vex2, Xcelium runner only)
 #   -x auto|questa|xcelium  simulator (default auto: hw/.../tb/run_lane_tb_xcm.sh (Xcelium) when it exists, else run_lane_tb.sh (Questa))
 #   -u 0|1         also run the unloaded-latency point (+win=1, one packet in flight) for every P2 config (default 1)
 #   -X 0|1         P2 extras (default 1): modes 00/01 at 64 and 1024 B (L=64), HBM model default latency, one TX back-pressure point
@@ -26,17 +27,21 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 TB=$ROOT/hw/reconic/compute/dpa/tb
 PROF=all; SIZES="64 128 256 1024"; CL_SIZES="64 128"; MODES="0 1 3"; ECS="1"; SEEDS="1"; OUT=./prof_out; JOBS=4; SIM=auto; UNL=1; EXTRA=1; LAT=40
-P3SIZES="64 512 1500"; ONLYPLOT=0; NOPLOT=0; KEY=""
+P3SIZES="64 512 1500"; ONLYPLOT=0; NOPLOT=0; KEY=""; CORE=vex
 while [[ $# -gt 0 ]]; do case $1 in
   -P) PROF=$2; shift 2;; -s) SIZES=$2; shift 2;; -L) CL_SIZES=$2; shift 2;; -m) MODES=$2; shift 2;; -e) ECS=$2; shift 2;;
   -S) SEEDS=$2; shift 2;; -o) OUT=$2; shift 2;; -j) JOBS=$2; shift 2;; -x) SIM=$2; shift 2;; -u) UNL=$2; shift 2;; -X) EXTRA=$2; shift 2;;
-  -l) LAT=$2; shift 2;; -3s) P3SIZES=$2; shift 2;; -n) ONLYPLOT=1; shift;; -p) NOPLOT=1; shift;; -k) KEY=$2; shift 2;;
+  -l) LAT=$2; shift 2;; -C) CORE=$2; shift 2;; -3s) P3SIZES=$2; shift 2;; -n) ONLYPLOT=1; shift;; -p) NOPLOT=1; shift;; -k) KEY=$2; shift 2;;
   -h|--help) sed -n 2,30p "$0"; exit 0;; *) echo "unknown option $1"; sed -n 2,30p "$0"; exit 2;; esac; done
 mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd)
 
 if [[ $SIM == auto ]]; then [[ -x $TB/run_lane_tb_xcm.sh ]] && SIM=xcelium || SIM=questa; fi
 case $SIM in xcelium) RUNNER=$TB/run_lane_tb_xcm.sh;; questa) RUNNER=$TB/run_lane_tb.sh;; *) echo "bad -x"; exit 2;; esac
 [[ -x $RUNNER ]] || { echo "runner $RUNNER not found"; exit 2; }
+case $CORE in vex) CSFX="";; vex2) CSFX=_vex2; [[ $SIM == xcelium ]] || { echo "-C vex2 needs the Xcelium runner (-x xcelium)"; exit 2; };; *) echo "bad -C $CORE"; exit 2;; esac
+export CE_CORE=$CORE   # read by the runner (run_lane_tb_xcm.sh)
+# Profile 3 flush modes: VexiiRiscv has no whole-D$ invalidate (sw/dpa/platform/dpa_dcache.h), FLUSH_MODE=1 is VexRiscv only
+P3FMS="1 2"; [[ $CORE == vex2 ]] && P3FMS="2"
 
 if [[ $ONLYPLOT -eq 0 ]]; then
   mkdir -p "$OUT/logs" "$OUT/sim" "$OUT/build"
@@ -56,10 +61,10 @@ if [[ $ONLYPLOT -eq 0 ]]; then
   # Profile 3 runs at the first line size only: the coherence payload's cache-alias helper must know it (CACHE_L)
   CL0=${CL_SIZES%% *}
   CSZ=$(sed -n 's/^CACHE_SIZE=//p' "$OUT/cache_cfg.txt"); CSL=$(python3 -I -c "print(int(__import__('sys').argv[1]).bit_length()-1)" "$CSZ")   # log2(cache_ss_pkg::CACHE_SIZE) for the alias helper
-  mk payloads/coherence_test "$BUILD/fw_coh/dpa_coh.hex" "$BUILD/fw_coh" "CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
-  mk payloads/coherence_test "$BUILD/fw_coh_f1/dpa_coh.hex" "$BUILD/fw_coh_f1" "FLUSH_MODE=1 CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
-  mk payloads/coherence_test "$BUILD/fw_coh_f2/dpa_coh.hex" "$BUILD/fw_coh_f2" "FLUSH_MODE=2 CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
-  mk payloads/coherence_test "$BUILD/fw_coh_f0/dpa_coh.hex" "$BUILD/fw_coh_f0" "FLUSH_MODE=0 CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
+  mk payloads/coherence_test "$BUILD/fw_coh/dpa_coh.hex" "$BUILD/fw_coh" "CORE=$CORE CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
+  for fm in $P3FMS 0; do
+    mk payloads/coherence_test "$BUILD/fw_coh_f$fm/dpa_coh.hex" "$BUILD/fw_coh_f$fm" "CORE=$CORE FLUSH_MODE=$fm CACHE_L=$CL0 CACHE_SIZE_LOG2=$CSL"
+  done
   LOOPHEX=$BUILD/fw/dpa_loopback.hex
 
   # ---- job list: name|L|EC|FM|plusargs     (FM empty = payload default; +loop jobs use the loopback payload)
@@ -94,7 +99,7 @@ if [[ $ONLYPLOT -eq 0 ]]; then
   fi
   if [[ $PROF == 3 || $PROF == all ]]; then
     l0=${CL_SIZES%% *}
-    for fm in 1 2; do for e in 0 1; do for sz in $P3SIZES; do
+    for fm in $P3FMS; do for e in 0 1; do for sz in $P3SIZES; do
       # coherence payload: the CE reads and rewrites the packet; window 100 packets after 40 warm-up
       # EC=0: +nocheck (the TX data check fails by design at small sizes: the CE's narrow stores are not complete when the PR reads, see README)
       nc=""; [[ $e -eq 0 ]] && nc="+nocheck"
@@ -113,13 +118,13 @@ if [[ $ONLYPLOT -eq 0 ]]; then
     local fmo=(); [[ -n $fm ]] && fmo=(-F "$fm")
     local pl=(); for a in $pa; do pl+=(-p "$a"); done
     RUNTAG="_${name}" DPA_TB_BUILD="$BUILD" "$RUNNER" -b lane -t perf -s "$seed" -L "$l" -e "$e" "${fmo[@]}" $nflag -o "$OUT/sim" "${pl[@]}" > "$OUT/logs/$jn.log" 2>&1
-    local rd; rd=$(ls -d "$OUT"/sim/lane_perf_s${seed}_L${l}_ec${e}${fm:+_f$fm}_${name} 2>/dev/null | head -1)
+    local rd; rd=$(ls -d "$OUT"/sim/lane_perf_s${seed}_L${l}_ec${e}${CSFX}${fm:+_f$fm}_${name} 2>/dev/null | head -1)
     [[ -n $rd && -f $rd/simulate.log ]] && cp "$rd/simulate.log" "$OUT/logs/$jn.simulate.log"
-    printf 'name=%s\nseed=%s\nL=%s\nec=%s\nfm=%s\nsim=%s\nverdict=%s\n' "$name" "$seed" "$l" "$e" "$fm" "$SIM" \
+    printf 'name=%s\nseed=%s\nL=%s\nec=%s\nfm=%s\nsim=%s\ncore=%s\nverdict=%s\n' "$name" "$seed" "$l" "$e" "$fm" "$SIM" "$CORE" \
       "$(grep -aE 'TEST (PASSED|FAILED)' "$OUT/logs/$jn.log" | tail -1 | sed 's/.*\] //;s/ (.*//')" > "$OUT/logs/$jn.meta"
     echo "done $jn: $(tail -1 "$OUT/logs/$jn.log" | cut -c1-120)"
   }
-  export -f run_job; export OUT BUILD RUNNER SIM
+  export -f run_job; export OUT BUILD RUNNER SIM CORE CSFX
 
   # phase A: the first job of every (L, EC) configuration compiles it (no -n); different configs have different directories: parallel
   : > "$OUT/phaseA.txt"; : > "$OUT/phaseB.txt"; declare -A seen

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run_lane_tb_xcm.sh: build + run the DPA lane / wrapper / dm_control testbenches (Xcelium 23.03), real CE_VEX, cache, desc_mem, kvs_dma.
+# run_lane_tb_xcm.sh: build + run the DPA lane / wrapper / dm_control testbenches (Xcelium 23.03), real CE (CE_VEX or CE_VEX2), cache, desc_mem, kvs_dma.
 #
 # Usage: run_lane_tb.sh [-b lane|wrapper|dm] [-t test] [-s seed] [-L line_bytes] [-e 0|1] [-g NAME=VAL]... [-p +plusarg]...
 #                       [-o outroot] [-w] [-c] [-n]
@@ -16,6 +16,8 @@
 #   -F n       coherence payload FLUSH_MODE (0 none, 1 whole D$, 2 single lines); default = the payload Makefile default
 #   -w         waves (SHM probe)    -c  coverage (-coverage all, cov_work)    -n  reuse the compiled library of this config
 # DPA_TB_EXTRA="files..." adds extra TB sources (probes) to the compile.
+# CE_CORE=vex|vex2 selects the compute engine (default vex): vex2 = VexiiRiscv (compute_engine_vex2, define CE_VEX2, netlist
+#   build/au55c/compute_engine/vexiiriscv/VexiiRiscvU55.v, same bootrom and payloads); its config / run dirs get the suffix _vex2.
 # Output dir: <outroot>/<bench>_<test>_s<seed>_L<L>_ec<E>/ (simulate.log), compiled library in <outroot>/cfg_<bench>_L<L>_ec<E>/
 # Exit status 0 only if TEST PASSED and no unexpected ** Error / ** Fatal lines.
 set -u
@@ -33,18 +35,24 @@ export DPA_TB_OUT=${DPA_TB_OUT:-}
 SIMLIB=${XCM_SIMLIB:-/work/amotta/sim_libs/xcelium}
 VIVADO_DIR=$(dirname "$(dirname "$(readlink -f "$(command -v vivado)")")")
 BUILD=${DPA_TB_BUILD:-$OUTROOT/build}          # firmware, bootrom, file lists
-VEX_RTL=$ROOT/build/au55c/compute_engine/vexriscv/VexRiscvU55.v
+CE_CORE=${CE_CORE:-vex}
+case $CE_CORE in
+  vex)  CE_DEF=CE_VEX;  CE_RTL=$ROOT/build/au55c/compute_engine/vexriscv/VexRiscvU55.v;   CE_RTL_OPT=-vex-rtl;  CE_SFX="";;
+  vex2) CE_DEF=CE_VEX2; CE_RTL=$ROOT/build/au55c/compute_engine/vexiiriscv/VexiiRiscvU55.v; CE_RTL_OPT=-vex2-rtl; CE_SFX=_vex2;;
+  *) echo "bad CE_CORE=$CE_CORE (vex|vex2)"; exit 2;;
+esac
 case $BENCH in lane) TOP=tb_dpa_lane;; wrapper) TOP=tb_dpa_wrapper;; dm) TOP=tb_dpa_dm;; *) echo "bad bench"; exit 2;; esac
 # the cache geometry is part of the build: names get a suffix only for a non-default way count / hash (4 ways, hash on)
 WH=""; [[ $WAYS -ne 4 || $HASH -ne 1 ]] && WH=_w${WAYS}h${HASH}
-CFG=cfg_${BENCH}_L${LINE}_ec${EC}${WH}${CFGTAG:-}
+CFG=cfg_${BENCH}_L${LINE}_ec${EC}${WH}${CE_SFX}${CFGTAG:-}
 CFGDIR=$OUTROOT/$CFG
-RUNDIR=$OUTROOT/${BENCH}_${TEST}_s${SEED}_L${LINE}_ec${EC}${WH}${CFGTAG:-}${FM:+_f$FM}${RUNTAG:-}
+RUNDIR=$OUTROOT/${BENCH}_${TEST}_s${SEED}_L${LINE}_ec${EC}${WH}${CE_SFX}${CFGTAG:-}${FM:+_f$FM}${RUNTAG:-}
 mkdir -p "$BUILD" "$OUTROOT"
 # one builder per config: parallel launches wait on the lock, then reuse the finished build (-n)
 exec 9>"$OUTROOT/$CFG.lock"; flock 9
 
-# ---- firmware (bootrom with mailbox, loopback payload): once per outroot
+# ---- firmware (bootrom with mailbox, loopback payload): once per outroot. Own lock: configs with different locks share $BUILD
+exec 8>"$BUILD/.fw.lock"; flock 8
 if [[ ! -f $BUILD/bootrom/bootrom.sv ]]; then
   make -C "$ROOT/sw/dpa/bootrom/vex" BUILD_DIR="$BUILD/bootrom" all > "$BUILD/bootrom.log" 2>&1 || { echo "bootrom build failed ($BUILD/bootrom.log)"; exit 3; }
 fi
@@ -54,12 +62,13 @@ fi
 HEX=$BUILD/fw/dpa_loopback.hex
 # coherence payload (CE reads and transforms the packets) for the coh* tests
 if [[ $TEST == coh* || $TEST == perf ]]; then
-  FWD=fw_coh_L${LINE}${WH}${FM:+_f$FM}
+  FWD=fw_coh_L${LINE}${WH}${FM:+_f$FM}${CE_SFX}
   if [[ ! -f $BUILD/$FWD/dpa_coh.hex ]]; then
-    make -C "$ROOT/sw/dpa/payloads/coherence_test" BUILD_DIR="$BUILD/$FWD" CACHE_L=$LINE CACHE_SIZE_LOG2=$(python3 -I -c "import re,sys;m=re.search(r'CACHE_SIZE\s*=\s*([0-9]+)\s*\*\s*([0-9]+)',open(sys.argv[1]).read());print((int(m.group(1))*int(m.group(2))).bit_length()-1)" "$ROOT/hw/reconic/compute/cache_subsystem/cache_ss_pkg.sv") CACHE_WAYS=$WAYS CACHE_HASH=$HASH ${FM:+FLUSH_MODE=$FM} all > "$BUILD/$FWD.log" 2>&1 || { echo "coherence payload build failed ($BUILD/$FWD.log)"; exit 3; }
+    make -C "$ROOT/sw/dpa/payloads/coherence_test" BUILD_DIR="$BUILD/$FWD" CORE="$CE_CORE" CACHE_L=$LINE CACHE_SIZE_LOG2=$(python3 -I -c "import re,sys;m=re.search(r'CACHE_SIZE\s*=\s*([0-9]+)\s*\*\s*([0-9]+)',open(sys.argv[1]).read());print((int(m.group(1))*int(m.group(2))).bit_length()-1)" "$ROOT/hw/reconic/compute/cache_subsystem/cache_ss_pkg.sv") CACHE_WAYS=$WAYS CACHE_HASH=$HASH ${FM:+FLUSH_MODE=$FM} all > "$BUILD/$FWD.log" 2>&1 || { echo "coherence payload build failed ($BUILD/$FWD.log)"; exit 3; }
   fi
   HEX=$BUILD/$FWD/dpa_coh.hex
 fi
+exec 8>&-
 
 # ---- compile + elaborate (once per config)
 if [[ $REUSE -eq 0 || ! -f $CFGDIR/.done ]]; then
@@ -78,7 +87,7 @@ if [[ $REUSE -eq 0 || ! -f $CFGDIR/.done ]]; then
   fi
   printf 'INCLUDE %s/cds.lib\n'"$PRIVLIB"'DEFINE work %s/xcelium_lib/work\n' "$SIMLIB" "$CFGDIR" > cds.lib
   echo 'DEFINE WORK work' > hdl.var
-  python3 -I "$ROOT/hw/reconic/compute/gen_ce_filelist.py" -tool questasim -core vex -bootrom "$BUILD/bootrom/bootrom.sv" -vex-rtl "$VEX_RTL" -o fl > fl.log 2>&1 || { echo "gen_ce_filelist failed"; cat fl.log; exit 3; }
+  python3 -I "$ROOT/hw/reconic/compute/gen_ce_filelist.py" -tool questasim -core "$CE_CORE" -bootrom "$BUILD/bootrom/bootrom.sv" "$CE_RTL_OPT" "$CE_RTL" -o fl > fl.log 2>&1 || { echo "gen_ce_filelist failed"; cat fl.log; exit 3; }
   # scratch package copies (line size / ENABLE_CACHE): the file list holds paths relative to fl/
   CS=$(grep -n 'cache_ss_pkg.sv' fl/dpa.f | head -1 | cut -d: -f1)
   if true; then   # always: the package default line size is not 64 any more
@@ -110,7 +119,7 @@ PYEOF
   if [[ $BENCH == dm ]]; then SRCS=("$ROOT/hw/reconic/compute/packet_writer/dm_control.sv" "$ROOT/hw/reconic/compute/packet_writer/dma_packet_writer.sv"); fi
   CLKIP=$ROOT/sim/build/ip/xlnx_clk_gen_cluster   # Vivado-generated MMCM wrapper of the CE clock generator (sim flow output, read only)
   xmvlog -64bit -nocopyright -work work -vtimescale 1ns/1ps "$CLKIP/xlnx_clk_gen_cluster_clk_wiz.v" "$CLKIP/xlnx_clk_gen_cluster.v" -logfile clkip.log > /dev/null 2>&1
-  xmvlog -64bit -nocopyright -sv -work work -vtimescale 1ns/1ps -define CE_VEX -define XCELIUM -define CACHE_WAYS_DEFAULT=$WAYS -define CACHE_INDEX_HASH_DEFAULT=$HASH "${COVC[@]}" -F fl/dpa_inc.f -F fl/dpa.f "${SRCS[@]}" \
+  xmvlog -64bit -nocopyright -sv -work work -vtimescale 1ns/1ps -define "$CE_DEF" -define XCELIUM -define CACHE_WAYS_DEFAULT=$WAYS -define CACHE_INDEX_HASH_DEFAULT=$HASH "${COVC[@]}" -F fl/dpa_inc.f -F fl/dpa.f "${SRCS[@]}" \
        "$HERE/dpa_tb_lib.sv" ${DPA_TB_EXTRA:-} -incdir "$HERE" -incdir "$ROOT/hw/reconic/compute/cache_subsystem" "$HERE/$TOP.sv" "$VIVADO_DIR/data/verilog/src/glbl.v" -logfile compile.log > /dev/null 2>&1
   grep -E '\*(E|F),' compile.log | head -20
   if grep -qE '\*(E|F),' compile.log || [[ ! -s compile.log ]]; then echo "compile FAILED ($CFGDIR/compile.log)"; exit 4; fi
@@ -130,7 +139,7 @@ rm -rf "$RUNDIR"; mkdir -p "$RUNDIR"; cd "$RUNDIR" || exit 2
 DO=""; [[ $WAVES -eq 1 ]] && DO+="database -open waves -shm -into waves.shm -default; probe -create $TOP -depth all -all -database waves; "
 DO+="run; exit"
 XMC=(); [[ $COV -eq 1 ]] && XMC=(-covtest "${BENCH}_${TEST}_s${SEED}" -covoverwrite)
-echo "run: bench=$BENCH test=$TEST seed=$SEED L=$LINE EC=$EC W=$WAYS H=$HASH out=$RUNDIR"
+echo "run: core=$CE_CORE bench=$BENCH test=$TEST seed=$SEED L=$LINE EC=$EC W=$WAYS H=$HASH out=$RUNDIR"
 t0=$(date +%s)
 xmsim -64bit -nocopyright -cdslib "$CFGDIR/cds.lib" -hdlvar "$CFGDIR/hdl.var" -svseed "$SEED" "${XMC[@]}" tb_snap -input "@$DO" \
      +test="$TEST" +seed="$SEED" +payload="$HEX" "${PLUS[@]}" -logfile simulate.log > /dev/null 2>&1

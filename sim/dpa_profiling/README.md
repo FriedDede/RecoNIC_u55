@@ -20,6 +20,9 @@ Options: `-P 2|3|all`, `-s` sizes, `-L` cache line sizes (64/128/256), `-m` pack
 0 = 00), `-e` ENABLE_CACHE list, `-S` seeds, `-o` out dir, `-j` parallel jobs, `-x auto|questa|xcelium`, `-u` unloaded-latency runs,
 `-X` P2 extras (modes 00/01 at 64/1024 B, HBM default latency, HBM latency 10, TX back-pressure points), `-l` HBM latency (40),
 `-3s` P3 sizes, `-k REGEX`, `-p` no plots. `-h` prints the usage.
+`-C vex|vex2` selects the compute engine core (default `vex`; `vex2` = VexiiRiscv dat2_rb_la, `compute_engine_vex2`, Xcelium only:
+the runner reads `CE_CORE`, config and run dirs get the suffix `_vex2`). First vex2 run: `20261214_vex2_dat2_rb_la` (same Profile 2 matrix as `20261211_v3_sameclk`). Profile 3 with `-C vex2` runs FLUSH_MODE 2 only
+(Zicbom, no whole-D$ invalidate); vex / vex2 Profile 3 on the same RTL: `20261214_vex_p3`, `20261214_vex2_p3` (`-P 3 -L 128`).
 Failed jobs: `grep -L 'verdict=TEST PASSED' $OUT/logs/*.meta`, then re-run only those with `-k '^(name1|name2)$'` (the regex is matched against the job name without the seed suffix;
 `jobs.txt` always keeps the full list; the first re-run job of each configuration recompiles it, so a testbench edit is picked up). The plot step lists failed / incomplete jobs in `summary.txt`.
 

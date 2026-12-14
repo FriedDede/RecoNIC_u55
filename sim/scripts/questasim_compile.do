@@ -74,19 +74,21 @@ vlog -64 +define+DEBUG -work reco +incdir+$root_dir/hw/reconic/compute/lookside/
 vlog -64 +define+DEBUG -work reco +incdir+$root_dir/hw/reconic/compute/lookside/kernel -f ./kernel.f
 
 # Compute engine (hw/riscv-cores + hw/reconic/compute): same file list as the hardware
-# build (hw/reconic/compute/gen_ce_filelist.py). CE_CORE (vex, mini or snitch), DPA_BOOTROM,
-# CE_VEX_RTL and CE_MINI_RTL come from sim/Makefile (make ce builds the bootrom and the
-# VexRiscv / riscv-mini rtl).
+# build (hw/reconic/compute/gen_ce_filelist.py). CE_CORE (vex, vex2, mini or snitch), DPA_BOOTROM,
+# CE_VEX_RTL, CE_VEX2_RTL and CE_MINI_RTL come from sim/Makefile (make ce builds the bootrom and the
+# VexRiscv / VexiiRiscv / riscv-mini rtl).
 # QUESTA selects the Questa workarounds in the PULP sources
 CE_CORE=${CE_CORE:-vex}
 CE_VEX_RTL=${CE_VEX_RTL:-$build_dir/compute_engine/vexriscv/VexRiscvU55.v}
+CE_VEX2_RTL=${CE_VEX2_RTL:-$build_dir/compute_engine/vexiiriscv/VexiiRiscvU55.v}
 CE_MINI_RTL=${CE_MINI_RTL:-$build_dir/compute_engine/riscv_mini/Tile.sv}
-DPA_BOOTROM=${DPA_BOOTROM:-$build_dir/compute_engine/bootrom_$CE_CORE/bootrom.sv}
+DPA_BOOTROM=${DPA_BOOTROM:-$build_dir/compute_engine/bootrom_${CE_CORE%2}/bootrom.sv}   # vex2 runs the vex bootrom
 python3 -I $root_dir/hw/reconic/compute/gen_ce_filelist.py -tool questasim -core $CE_CORE -bootrom $DPA_BOOTROM \
-  -mini-rtl $CE_MINI_RTL -vex-rtl $CE_VEX_RTL
+  -mini-rtl $CE_MINI_RTL -vex-rtl $CE_VEX_RTL -vex2-rtl $CE_VEX2_RTL
 CE_DEFINE=""
 [ "$CE_CORE" = mini ] && CE_DEFINE="+define+CE_MINI"
 [ "$CE_CORE" = vex ] && CE_DEFINE="+define+CE_VEX"
+[ "$CE_CORE" = vex2 ] && CE_DEFINE="+define+CE_VEX2"
 # -mfcu: one compilation unit, as in Vivado (riscv-cores sources rely on macros
 # included by earlier files, e.g. REQRSP_TYPEDEF_ALL in snitch_core_axi.sv)
 vlog -64 -sv -mfcu +define+QUESTA -L xpm -work reco -f ./dpa_inc.f -f ./dpa.f

@@ -32,10 +32,14 @@ localparam ce_IdWidthCore       = 1;
 // ID width of the CE uncore port, per core (the CE define is a compile flag of every flow, see dpa/tb/run_lane_tb_xcm.sh):
 //   VexRiscv (CE_VEX): 1 + clog2(CORE_NUMBER) = clog2(2 * CORE_NUMBER) = 1 for one core: only the port-select bits (I$/D$ and the core)
 //                      leave the CE, the constant 0 id of the VexRiscv buses is dropped inside compute_engine_vex
+//   VexiiRiscv (CE_VEX2): clog2(3 * CORE_NUMBER) = 2 for one core: port-select bits only (I$/D$/io and the core), the constant 0 id
+//                      of the VexiiRiscv buses is dropped inside compute_engine_vex2
 //   riscv-mini (CE_MINI): 1 + clog2(2 * CORE_NUMBER) = 2 (the tile's 5-bit ids are remapped to 1 + 1 bits; structural minimum would be 1 + clog2(CORE_NUMBER))
 //   snitch (default):  1 + clog2(3 * CORE_NUMBER) = 3 (each core exposes 3 channels)
 `ifdef CE_VEX
 localparam ce_IdWidthToUncore   = ce_IdWidthCore + $clog2(1 * CORE_NUMBER);
+`elsif CE_VEX2
+localparam ce_IdWidthToUncore   = $clog2(3 * CORE_NUMBER);
 `elsif CE_MINI
 localparam ce_IdWidthToUncore   = ce_IdWidthCore + $clog2(2 * CORE_NUMBER);
 `else

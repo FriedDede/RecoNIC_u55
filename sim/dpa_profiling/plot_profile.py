@@ -54,6 +54,7 @@ NUM = r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
 
 # ------------------------------------------------------------------ colors: one fixed hue per component (dataviz default palette, slot order)
 COMP = ["design", "ce", "pw", "cache", "hbm", "pr", "tx", "router"]
+CORE_NAME = {"vex": "VexRiscv", "vex2": "VexiiRiscv dual issue"}
 COMP_LABEL = {"design": "whole design (RX in -> TX out)", "ce": "CE loop (VexRiscv)", "pw": "dm_control / packet writer",
               "cache": "lane cache (cache_filter)", "hbm": "HBM channel (hbm_mux master)", "pr": "packet_reader",
               "tx": "TX path", "router": "rx_router"}
@@ -682,6 +683,10 @@ def main():
         print("no results in", out)
         return 1
     df.to_csv(os.path.join(out, "profile.csv"), index=False)
+    # CE core of the runs (meta "core=", PROF cfg "core="; runs before vex2 support have neither: VexRiscv)
+    cores = set(col(df, "core", "").dropna()) | set(col(df, "cfg_core", "").dropna())
+    cores = {c for c in cores if c} or {"vex"}
+    COMP_LABEL["ce"] = "CE loop (" + " + ".join(CORE_NAME.get(c, c) for c in sorted(cores)) + ")"
     dp = df[df["has_prof"]].copy()   # plots: runs with PROF data only (failed-check runs are marked * where labels allow)
     for t in ("dark",):
         p2m = dp[(dp["profile"] == 2) & (dp["kind"] == "saturated")]["mode"].dropna().unique()

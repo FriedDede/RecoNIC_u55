@@ -10,6 +10,12 @@
 //       histogram, dm_control stage state histograms, RX input blocking, TX beats.
 //   [E] per-packet end-to-end latency and its stage split (RX first beat -> PW VALID write -> CE sees VALID -> CE TX post ->
 //       PR reads VALID -> first TX beat), min/avg/p99.
+// CE_VEX2 (VexiiRiscv): [A] retire = core cycles with >= 1 commit (PerformanceCounterPlugin commitCount; retired counts both lanes), no flush / fence /
+//   rdhaz classes (the load-after-store wait is not observable on the bus); flush = no commit while a cbo's write-backs are pending (cmbTrap:
+//   loads / fences replayed); store = an iobus store or a D$ write-back outstanding;
+//   [B] uncached reads / stores are on the iobus, dram stores = D$ write-backs (dbus AW -> B); [F] write-back, write-allocate D$: refill reasons
+//   cold / evicted / flushed (a refill of a line the shadow still holds: only cbo.inval removes a line without a refill); flush_single = effective
+//   cbo.inval, flush_dropped_line = the same (an effective inval always drops a line), flush_whole = effective cbo.clean (write-backs).
 // Report lines: "PROF[tag] <group>: key=value ..." (parsed by sim/dpa_profiling/plot_profile.py). Times in ns, cycles are 4 ns (axis) / core clock.
 
   `define PF_CF  `LCF
@@ -19,34 +25,39 @@
 
   // ---------------------------------------------------------------- [F] CE D$ shadow model: why does a line get refilled?
   // VexRiscv D$: write-through, NO write-allocate, 1 way, 32 B lines, 256 sets; flush = invalidate the line at INDEX lineId (any tag) or all.
+  // VexiiRiscv D$ (CE_VEX2): write-back, write-allocate, 1 way, 64 B lines, 128 sets (PF_DC_LB / PF_DC_NSET); only refills are tracked.
   // The shadow follows the bus events (refill = AR len 3 ... R last, flush ops, stores) and, for every refill, records why the line was
   // missing: cold (never loaded), evicted (an earlier refill of another line with the same index replaced it), flushed (an invalidate
   // op hit its index), or store_absent (a store went to the line while it was absent: no allocate, the next load refills it).
   typedef struct { int kind; real t; logic [31:0] by; int cls; } dce_t;    // kind 0 none, 1 evicted, 2 flushed, 3 store_absent
-  logic [26:0] dc_line [256]; bit dc_val [256];
+  logic [26:0] dc_line [PF_DC_NSET]; bit dc_val [PF_DC_NSET];   // line address = byte address >> PF_DC_LB
   dce_t dc_last [logic [26:0]];
   longint unsigned pd_n [4][4], pd_evby [4][4];     // [class stack/glob/pkt/other][reason cold/evicted/flushed/store_absent], [class][evictor class]
-  longint unsigned pd_idx [256][4];                 // per D$ index and reason
-  longint unsigned pd_idx_cls [256][4];             // per D$ index and refill class
+  longint unsigned pd_idx [PF_DC_NSET][4];          // per D$ index and reason
+  longint unsigned pd_idx_cls [PF_DC_NSET][4];      // per D$ index and refill class
   longint unsigned pd_walk_sp = 0, pd_walk_cyc = 0;
   longint unsigned pd_fl_single = 0, pd_fl_whole = 0, pd_fl_coll = 0;   // flush ops; single-line flushes that dropped a line
   int pd_trace_n = 0; bit pd_trace = 0; int pd_trace_max = 60;
-  initial begin pd_trace = $test$plusargs("dctrace"); void'($value$plusargs("dctrace_n=%d", pd_trace_max)); for (int i = 0; i < 256; i++) dc_val[i] = 0; end
+  initial begin pd_trace = $test$plusargs("dctrace"); void'($value$plusargs("dctrace_n=%d", pd_trace_max)); for (int i = 0; i < PF_DC_NSET; i++) dc_val[i] = 0; end
   function automatic void pd_clear();
     for (int a = 0; a < 4; a++) for (int r = 0; r < 4; r++) begin pd_n[a][r] = 0; pd_evby[a][r] = 0; end
-    for (int i = 0; i < 256; i++) for (int r = 0; r < 4; r++) begin pd_idx[i][r] = 0; pd_idx_cls[i][r] = 0; end
+    for (int i = 0; i < PF_DC_NSET; i++) for (int r = 0; r < 4; r++) begin pd_idx[i][r] = 0; pd_idx_cls[i][r] = 0; end
     pd_fl_single = 0; pd_fl_whole = 0; pd_fl_coll = 0; pd_walk_sp = 0; pd_walk_cyc = 0;
   endfunction
   initial pd_clear();
   string pd_rname [4] = '{"cold", "evicted", "flushed", "store_absent"};
 
   function automatic void pd_refill(logic [31:0] raddr);
-      automatic logic [26:0] ln = raddr[31:5];
-      automatic int ix = int'(ln[7:0]);
+      automatic logic [26:0] ln = 27'(raddr >> PF_DC_LB);
+      automatic int ix = int'(ln) % PF_DC_NSET;
       automatic int ac = pf_class(raddr);
       automatic int rs = 0;
       automatic string why = "cold";
       if (dc_last.exists(ln)) begin rs = dc_last[ln].kind; why = pd_rname[rs]; end
+`ifdef CE_VEX2
+      // the shadow still holds the line: it can only have been dropped by a cbo.inval (not tracked by address)
+      if (dc_val[ix] && dc_line[ix] == ln) begin rs = 2; why = pd_rname[rs]; end
+`endif
       if (perf_run) begin
         pd_n[ac][rs]++; pd_idx[ix][rs]++; pd_idx_cls[ix][ac]++;
         if (rs == 1) pd_evby[ac][dc_last[ln].cls]++;
@@ -58,6 +69,9 @@
                  (rs == 2) ? $sformatf(" (%s at t=%0.0f)", (dc_last[ln].by == 32'hFFFF_FFFE) ? "spurious whole-D$ flusher walk" : $sformatf("flush of index %02h", dc_last[ln].by[7:0]), dc_last[ln].t) :
                  (rs == 3) ? $sformatf(" (store to the absent line at t=%0.0f)", dc_last[ln].t) : "");
       end
+`ifdef CE_VEX2
+      if (perf_run && rs == 2) pd_fl_coll++;
+`endif
       if (dc_val[ix] && dc_line[ix] != ln) begin       // the victim of this refill
         automatic dce_t e; e.kind = 1; e.t = $realtime; e.by = raddr; e.cls = ac;
         dc_last[dc_line[ix]] = e;
@@ -66,6 +80,7 @@
       if (dc_last.exists(ln)) dc_last.delete(ln);
   endfunction
 
+`ifndef CE_VEX2
   always @(posedge core_clk) if (perf_en) begin
     // flush op accepted
     if (`PF_VEX.dataCache_1_io_cpu_flush_valid && `PF_VEX.dataCache_1_io_cpu_flush_ready) begin
@@ -96,8 +111,10 @@
       end
     end
   end
+`endif  // CE_VEX2
 
 
+`ifndef CE_VEX2   // VexRiscv D$ / flusher internals (tag writes, flusher walks)
   // +tagdbg=<lo>[,<hi>]: print every D$ tag-array write (hex idx range, default f0..ff) of the window with its source (refill done / flusher walk) and the valid bit
   int pd_tg_lo = 'hF0, pd_tg_hi = 'hFF, pd_tg_n = 0; bit pd_tagdbg = 0;
   initial begin string a; pd_tagdbg = $test$plusargs("tagdbg"); if ($value$plusargs("tagdbg=%s", a)) void'($sscanf(a, "%h,%h", pd_tg_lo, pd_tg_hi)); end
@@ -154,6 +171,7 @@
       pd_ft_post = 4;
     end
   end
+`endif  // CE_VEX2
 
   // ---------------------------------------------------------------- [A] core cycle classes
   localparam int NCLS = 9;
@@ -163,6 +181,9 @@
   bit pc_db_act = 0, pc_db_ref = 0, pc_ib_act = 0;
   real pc_db_t0, pc_ib_t0;
   logic [31:0] pc_db_addr;
+  // CE_VEX2: uncached reads (iobus AR -> R last), iobus stores and D$ write-backs outstanding
+  bit pc_ub_act = 0; real pc_ub_t0; logic [31:0] pc_ub_addr;
+  int pc_st_out = 0, pc_wb_out = 0;
 
   // [B] event latency accumulators (core cycles): unc reads by region, stores by region
   localparam int NUR = 4, NST = 4;   // unc: 0 RX ring, 1 TX ring, 2 other desc, 3 other ; stores: 0 TX ring, 1 RX ring, 2 other desc, 3 DRAM
@@ -171,6 +192,7 @@
   longint unsigned pe_ir_n = 0; real pe_ir_lat = 0;
   typedef struct { real t; int reg_; bit tagpost; } stw_t;
   stw_t pe_stq [$];
+  real  pe_wbq [$];                 // CE_VEX2: D$ write-backs, AW hs times (dbus, in order)
 
   function automatic int pf_ur_reg(logic [31:0] a);
     if (a >= 32'h1000_0400 && a < 32'h1000_0C00) return 0;
@@ -196,6 +218,61 @@
   initial pp_clear();
 
   real pp_cp = 4.0;
+`ifdef CE_VEX2
+  always @(posedge core_clk) if (perf_en) begin
+    // bus state tracking (always, so the state is right when the window opens)
+    // dbus: D$ refills only (one at a time)
+    if (`PF_DBUS.ar_valid && !pc_db_act) begin pc_db_act = 1; pc_db_t0 = $realtime; pc_db_addr = `PF_DBUS.ar_addr; end
+    if (pc_db_act && `PF_DBUS.r_valid && `PF_DBUS.r_ready && `PF_DBUS.r_last) begin pd_refill(pc_db_addr); pc_db_act = 0; end
+    // iobus reads: uncached (desc_mem rings, job area, CLINT)
+    if (`PF_UBUS.ar_valid && !pc_ub_act) begin pc_ub_act = 1; pc_ub_t0 = $realtime; pc_ub_addr = `PF_UBUS.ar_addr; end
+    if (pc_ub_act && `PF_UBUS.r_valid && `PF_UBUS.r_ready && `PF_UBUS.r_last) begin
+      if (perf_run) begin automatic int rg = pf_ur_reg(pc_ub_addr); pe_ur_n[rg]++; pe_ur_lat[rg] += ($realtime - pc_ub_t0) / pp_cp; end
+      pc_ub_act = 0;
+    end
+    if (`PF_IBUS.ar_valid && !pc_ib_act) begin pc_ib_act = 1; pc_ib_t0 = $realtime; end
+    if (pc_ib_act && `PF_IBUS.r_valid && `PF_IBUS.r_ready && `PF_IBUS.r_last) begin
+      if (perf_run) begin pe_ir_n++; pe_ir_lat += ($realtime - pc_ib_t0) / pp_cp; end
+      pc_ib_act = 0;
+    end
+    // iobus stores: AW handshake -> B handshake (id 0: in order)
+    if (`PF_UBUS.aw_valid && `PF_UBUS.aw_ready) begin
+      automatic stw_t e; e.t = $realtime; e.reg_ = pf_st_reg(`PF_UBUS.aw_addr);
+      e.tagpost = (e.reg_ == 0) && (`PF_UBUS.aw_addr[2:0] == 3'd0) && (`PF_UBUS.aw_size == 3'd1);
+      pe_stq.push_back(e); pc_st_out++;
+    end
+    if (`PF_UBUS.b_valid && `PF_UBUS.b_ready && pe_stq.size() > 0) begin
+      automatic stw_t e; automatic real l;
+      e = pe_stq.pop_front(); l = ($realtime - e.t) / pp_cp; pc_st_out--;
+      if (perf_run) begin
+        pe_st_n[e.reg_]++; pe_st_lat[e.reg_] += l; if (l > pe_st_lat_max[e.reg_]) pe_st_lat_max[e.reg_] = l;
+        if (e.tagpost) begin pe_st_tagpost_n++; pe_st_tagpost_lat += l; end
+      end
+    end
+    // D$ write-backs: dbus AW -> B, region 3 (dram)
+    if (`PF_DBUS.aw_valid && `PF_DBUS.aw_ready) begin pe_wbq.push_back($realtime); pc_wb_out++; end
+    if (`PF_DBUS.b_valid && `PF_DBUS.b_ready && pe_wbq.size() > 0) begin
+      automatic real l = ($realtime - pe_wbq.pop_front()) / pp_cp; pc_wb_out--;
+      if (perf_run) begin pe_st_n[3]++; pe_st_lat[3] += l; if (l > pe_st_lat_max[3]) pe_st_lat_max[3] = l; end
+    end
+    // effective cbo ops (one per L1 doCbm outside a freeze): inval -> flush_single, clean -> flush_whole (dcwhy columns)
+    if (perf_run && `PF_VEX.LsuL1Plugin_logic_lsu_ctrl_doCbm && !`PF_VEX.execute_freeze_valid) begin
+      if (`PF_VEX.execute_ctrl3_down_LsuL1_INVALID_lane0) pd_fl_single++; else pd_fl_whole++;
+    end
+    // class of this core cycle: retire = at least one commit (dual issue: up to 2 per cycle)
+    if (perf_run) begin
+      automatic int nc = int'(`PF_VEX.PerformanceCounterPlugin_logic_commitCount);
+      pc_retired += nc;
+      if (nc > 0)                              pc_cls[C_RET]++;
+      else if (`PF_VEX.LsuPlugin_logic_onCtrl_cmbTrap_pending) pc_cls[C_FLUSH]++;
+      else if (pc_db_act)                      pc_cls[C_DREF]++;
+      else if (pc_ub_act || `PF_UBUS.ar_valid) pc_cls[C_DUNC]++;
+      else if (pc_ib_act)                      pc_cls[C_IREF]++;
+      else if (pc_st_out > 0 || pc_wb_out > 0 || `PF_UBUS.aw_valid || `PF_DBUS.aw_valid) pc_cls[C_STORE]++;
+      else                                     pc_cls[C_OTHER]++;
+    end
+  end
+`else
   always @(posedge core_clk) if (perf_en) begin
     // bus state tracking (always, so the state is right when the window opens)
     if (`PF_CORE.axi_vex[1].ar_valid && !pc_db_act) begin
@@ -247,6 +324,7 @@
       else                                                                                                                     pc_cls[C_OTHER]++;
     end
   end
+`endif  // CE_VEX2
 
   // ---------------------------------------------------------------- [C]/[D] axis-domain probes
   longint unsigned pa_cyc = 0;
@@ -509,7 +587,7 @@
     s = $sformatf("PROF[%s] dcevby: stack_by_stack=%0.2f stack_by_glob=%0.2f stack_by_pkt=%0.2f", tag, real'(pd_evby[0][0])/np, real'(pd_evby[0][1])/np, real'(pd_evby[0][2])/np);
     $display("%s", s);
     s = $sformatf("PROF[%s] dcidx (D$ index:refills/pkt:class[S stack G glob P pkt]:reasons c/e/f/s):", tag);
-    for (int i = 0; i < 256; i++) begin
+    for (int i = 0; i < PF_DC_NSET; i++) begin
       automatic longint unsigned tot = pd_idx[i][0] + pd_idx[i][1] + pd_idx[i][2] + pd_idx[i][3];
       if (tot > 0) s = {s, $sformatf(" %02h:%0.2f:%s:%0d/%0d/%0d/%0d", i, real'(tot)/np, (pd_idx_cls[i][0] >= pd_idx_cls[i][2] && pd_idx_cls[i][0] >= pd_idx_cls[i][1]) ? "S" : (pd_idx_cls[i][1] >= pd_idx_cls[i][2]) ? "G" : "P",
                         pd_idx[i][0], pd_idx[i][1], pd_idx[i][2], pd_idx[i][3])};

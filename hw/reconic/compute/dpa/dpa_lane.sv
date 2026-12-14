@@ -164,15 +164,22 @@ axi_modify_address_intf #(
   dpa_pkg::axim64_core2mem_resp_t [dpa_pkg::DRAM_CH_NUMBER-1 : 0] m_axim_ce2cache_resp;
 
 // Compute engine parameters are in dpa_pkg.sv. The cores come from hw/riscv-cores:
-// VexRiscv (compute_engine_vex, CE_CORE=vex -> CE_VEX, default), riscv-mini
+// VexRiscv (compute_engine_vex, CE_CORE=vex -> CE_VEX, default), VexiiRiscv (compute_engine_vex2, CE_CORE=vex2 -> CE_VEX2), riscv-mini
 // (compute_engine_mini, CE_CORE=mini -> CE_MINI) or snitch (compute_engine_snitch, CE_CORE=snitch)
 `ifdef CE_VEX
-compute_engine_vex compute_engine_instance (
+compute_engine_vex #(
+`elsif CE_VEX2
+compute_engine_vex2 #(
 `elsif CE_MINI
-compute_engine_mini compute_engine_instance (
+compute_engine_mini #(
 `else
-compute_engine_snitch compute_engine_instance (
+compute_engine_snitch #(
 `endif
+  // desc_mem / cache clocks relative to the CE ref_clk (axis_aclk): SAME_CLOCK removes the CE output CDCs when the CE cluster also
+  // runs on ref_clk (CLUSTER_CLK_DOM_MODE in compute_engine_*.sv)
+  .DESC_CLK_DOM_MODE  ( DESC_CLK_DOM_MODE  ),
+  .CACHE_CLK_DOM_MODE ( CACHE_CLK_DOM_MODE )
+) compute_engine_instance (
 
   .ref_clk(axis_aclk),
   .ref_areset_n(internal_axis_rstn),

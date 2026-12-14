@@ -14,6 +14,7 @@
 #    ReCoNIC sources in hw/reconic/compute:
 #      dpa/dpa_pkg.sv                 compute engine parameters and AXI types
 #      dpa/compute_engine_vex.sv      VexRiscv compute engine   (-core vex)
+#      dpa/compute_engine_vex2.sv     VexiiRiscv compute engine (-core vex2)
 #      dpa/compute_engine_mini.sv     riscv-mini compute engine (-core mini)
 #      dpa/compute_engine_snitch.sv   snitch compute engine     (-core snitch)
 #      cache_subsystem/               dram cache in front of the compute engine
@@ -30,8 +31,8 @@
 #      dpa.f      RTL files in compile order
 #
 #    gen_ce_filelist.py -tool vivado|xsim|questasim -bootrom <bootrom.sv>
-#                       [-core vex|mini|snitch] [-vex-rtl <VexRiscvU55.v>]
-#                       [-mini-rtl <Tile.sv>] [-o <dir>]
+#                       [-core vex|vex2|mini|snitch] [-vex-rtl <VexRiscvU55.v>]
+#                       [-vex2-rtl <VexiiRiscvU55.v>] [-mini-rtl <Tile.sv>] [-o <dir>]
 #                       [-root <file> ...]
 #
 #    vivado: absolute paths, one per line. xsim/questasim: xvlog/vlog options,
@@ -54,6 +55,7 @@ except ImportError:
 
 CE_TOP = {
   'vex':    os.path.join(compute_dir, 'dpa/compute_engine_vex.sv'),
+  'vex2':   os.path.join(compute_dir, 'dpa/compute_engine_vex2.sv'),
   'mini':   os.path.join(compute_dir, 'dpa/compute_engine_mini.sv'),
   'snitch': os.path.join(compute_dir, 'dpa/compute_engine_snitch.sv'),
 }
@@ -86,7 +88,7 @@ def collect(core, bootrom, core_rtl, roots):
     d = os.path.join(compute_dir, sub)
     headers += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith('.svh') and os.path.isfile(os.path.join(d, f))]
   sources += reconic_sources() + [CE_TOP[core], bootrom]
-  # generated core rtl: riscv-mini Tile (chisel), VexRiscvU55 (SpinalHDL)
+  # generated core rtl: riscv-mini Tile (chisel), VexRiscvU55 / VexiiRiscvU55 (SpinalHDL)
   if core_rtl:
     sources.append(core_rtl)
 
@@ -150,6 +152,8 @@ def main():
                   help='riscv-mini Tile.sv, generated from chisel (-core mini only)')
   ap.add_argument('-vex-rtl', default='',
                   help='VexRiscvU55.v, generated from SpinalHDL (-core vex only)')
+  ap.add_argument('-vex2-rtl', default='',
+                  help='VexiiRiscvU55.v, generated from SpinalHDL (-core vex2 only)')
   ap.add_argument('-root', action='append', default=[],
                   help='file instantiating the compute engine (default: dpa/dpa_wrapper.sv, dpa/dpa_lane.sv)')
   ap.add_argument('-o', default='.', help='output directory')
@@ -160,7 +164,8 @@ def main():
     sys.exit('ERROR: [ce] bootrom not found: ' + args.bootrom)
   core_rtl = ''
   for core, arg, name in (('mini', args.mini_rtl, 'riscv-mini Tile.sv (-mini-rtl)'),
-                          ('vex', args.vex_rtl, 'VexRiscvU55.v (-vex-rtl)')):
+                          ('vex', args.vex_rtl, 'VexRiscvU55.v (-vex-rtl)'),
+                          ('vex2', args.vex2_rtl, 'VexiiRiscvU55.v (-vex2-rtl)')):
     if args.core == core:
       core_rtl = os.path.abspath(arg) if arg else ''
       if not os.path.isfile(core_rtl):

@@ -18,6 +18,7 @@
 #    make synth BOOTROM_DIR=../examples/systolic_mm/bootrom_u55
 #                                   # use that directory's bootrom.sv
 #    make build_nic CE_CORE=mini    # riscv-mini (or snitch) compute engine instead of VexRiscv
+#    make build_nic CE_CORE=vex2    # VexiiRiscv (dual issue, hw/riscv-cores/hw/cores/vex2/DSE.md dat2_rb_la)
 #    make build_nic CE_FREQ_CORE=200 CE_FREQ_CLUSTER=100
 #                                   # compute engine clocks in MHz (default 250 / 250);
 #                                   # different values need CE_CLK_DOM_MODE = ASYNC_CDC
@@ -45,7 +46,7 @@ OVERWRITE   ?= 0
 IMPL        ?= 1
 SYNTH       ?= 1
 # RISC-V compute engine, cores from the riscv-cores submodule:
-# vex (compute_engine_vex), mini (compute_engine_mini) or snitch (compute_engine_snitch)
+# vex (compute_engine_vex), vex2 (compute_engine_vex2), mini (compute_engine_mini) or snitch (compute_engine_snitch)
 CE_CORE     ?= vex
 # compute engine clocks in MHz (cores, cluster crossbar), generated from the 250 MHz axis_aclk
 CE_FREQ_CORE    ?= 250
@@ -55,18 +56,26 @@ CE_FREQ_CLUSTER ?= 250
 # used and must equal CE_FREQ_CLUSTER, checked by check_ce_clocks. Other frequencies need ASYNC_CDC.
 CE_RTL          = $(ROOT_DIR)/hw/reconic/compute/dpa/compute_engine_$(CE_CORE).sv
 CE_CLK_DOM_MODE = $(shell sed -n 's/^ *localparam *cd_mode *CE_CLK_DOM_MODE *= *\([A-Z_]*\) *;.*/\1/p' $(CE_RTL) 2>/dev/null)
+# cluster clock-domain mode (`localparam cd_mode CLUSTER_CLK_DOM_MODE`): SAME_CLOCK runs the cluster and the cores on the CE reference
+# clock (axis_aclk, CE_REF_FREQ MHz) without the cluster MMCM, so CE_FREQ_CORE and CE_FREQ_CLUSTER must both equal CE_REF_FREQ.
+CLUSTER_CLK_DOM_MODE = $(shell sed -n 's/^ *localparam *cd_mode *CLUSTER_CLK_DOM_MODE *= *\([A-Z_]*\) *;.*/\1/p' $(CE_RTL) 2>/dev/null)
+CE_REF_FREQ     = 250
 RISCV_CORES := $(ROOT_DIR)/hw/riscv-cores
 CE_BUILD_DIR = $(BUILD_DIR)/$(BOARD)/compute_engine
 # Directory of the bootrom.sv (module bootrom) compiled into the compute engine.
 # Empty: built from $(RISCV_CORES)/bootrom_u55 for CE_CORE in $(CE_BUILD_DIR)
 BOOTROM_DIR ?=
-BOOTROM      = $(if $(BOOTROM_DIR),$(abspath $(BOOTROM_DIR))/bootrom.sv,$(CE_BUILD_DIR)/bootrom_$(CE_CORE)/bootrom.sv)
+# VexiiRiscv (vex2) runs the VexRiscv rv32im bootrom (sw/dpa/bootrom/vex)
+CE_BOOTROM_CORE = $(if $(filter vex2,$(CE_CORE)),vex,$(CE_CORE))
+BOOTROM      = $(if $(BOOTROM_DIR),$(abspath $(BOOTROM_DIR))/bootrom.sv,$(CE_BUILD_DIR)/bootrom_$(CE_BOOTROM_CORE)/bootrom.sv)
 # riscv-mini Tile, generated from chisel (sbt) by the riscv-cores Makefile
 CE_MINI_RTL  = $(CE_BUILD_DIR)/riscv_mini/Tile.sv
 # VexRiscvU55, generated from SpinalHDL (sbt) by the riscv-cores Makefile
 CE_VEX_RTL   = $(CE_BUILD_DIR)/vexriscv/VexRiscvU55.v
+# VexiiRiscvU55, generated from SpinalHDL (sbt) by the riscv-cores Makefile (its default VEX2_ARGS: dat2_rb_la)
+CE_VEX2_RTL  = $(CE_BUILD_DIR)/vexiiriscv/VexiiRiscvU55.v
 CE_DEPS      = $(BOOTROM) $(if $(filter mini,$(CE_CORE)),$(CE_MINI_RTL)) \
-               $(if $(filter vex,$(CE_CORE)),$(CE_VEX_RTL))
+               $(if $(filter vex,$(CE_CORE)),$(CE_VEX_RTL)) $(if $(filter vex2,$(CE_CORE)),$(CE_VEX2_RTL))
 
 VIVADO      ?= vivado
 PYTHON      ?= python3
@@ -93,7 +102,8 @@ VIVADO_ARGS = -board $(BOARD) -max_pkt_len $(MAX_PKT_LEN) -jobs $(JOBS) \
               -bootrom $(BOOTROM) -ce_core $(CE_CORE) \
               -ce_core_freq_mhz $(CE_FREQ_CORE) -ce_cluster_freq_mhz $(CE_FREQ_CLUSTER) \
               $(if $(filter mini,$(CE_CORE)),-ce_mini_rtl $(CE_MINI_RTL)) \
-              $(if $(filter vex,$(CE_CORE)),-ce_vex_rtl $(CE_VEX_RTL))
+              $(if $(filter vex,$(CE_CORE)),-ce_vex_rtl $(CE_VEX_RTL)) \
+              $(if $(filter vex2,$(CE_CORE)),-ce_vex2_rtl $(CE_VEX2_RTL))
 
 .PHONY: build_nic mcs program_fpga_bit program_fpga_mcs check_target_id check_ce_clocks synth project clean FORCE
 
@@ -126,7 +136,12 @@ check_ce_clocks:
 	  echo "Error: $(notdir $(CE_RTL)) has CE_CLK_DOM_MODE = SAME_CLOCK (cores on the cluster clock), but"; \
 	  echo "       CE_FREQ_CORE=$(CE_FREQ_CORE) != CE_FREQ_CLUSTER=$(CE_FREQ_CLUSTER). Use equal frequencies or set ASYNC_CDC."; \
 	  exit 1; fi
-	@echo "CE clocks: $(CE_CLK_DOM_MODE), core $(CE_FREQ_CORE) MHz, cluster $(CE_FREQ_CLUSTER) MHz"
+	@test -n "$(CLUSTER_CLK_DOM_MODE)" || { echo "Error: CLUSTER_CLK_DOM_MODE not found in $(CE_RTL)"; exit 1; }
+	@if [ "$(CLUSTER_CLK_DOM_MODE)" = SAME_CLOCK ] && { [ "$(CE_FREQ_CORE)" != "$(CE_REF_FREQ)" ] || [ "$(CE_FREQ_CLUSTER)" != "$(CE_REF_FREQ)" ]; }; then \
+	  echo "Error: $(notdir $(CE_RTL)) has CLUSTER_CLK_DOM_MODE = SAME_CLOCK (cluster and cores on the $(CE_REF_FREQ) MHz reference clock, no MMCM),"; \
+	  echo "       but CE_FREQ_CORE=$(CE_FREQ_CORE) / CE_FREQ_CLUSTER=$(CE_FREQ_CLUSTER). Use $(CE_REF_FREQ) or set ASYNC_CDC."; \
+	  exit 1; fi
+	@echo "CE clocks: cluster on ref_clk: $(CLUSTER_CLK_DOM_MODE), core on cluster clock: $(CE_CLK_DOM_MODE), core $(CE_FREQ_CORE) MHz, cluster $(CE_FREQ_CLUSTER) MHz"
 
 synth:
 	$(MAKE) build_nic SYNTH=1 IMPL=0
@@ -151,6 +166,13 @@ $(CE_MINI_RTL):
 $(CE_VEX_RTL):
 	@test -f $(RISCV_CORES)/hw/cores/vex/VexRiscv/build.sbt || \
 	  { echo "Error: no VexRiscv sources, run: git submodule update --init --recursive hw/riscv-cores"; exit 1; }
+	$(MAKE) -C $(RISCV_CORES) BUILD_DIR=$(BUILD_DIR)/$(BOARD) $@
+
+# VexiiRiscvU55 (riscv-cores Makefile rule $(BUILD_DIR)/<run>/vexiiriscv/VexiiRiscvU55.v; needs the VexiiRiscv
+# submodules: git submodule update --init ext/SpinalHDL ext/rvls in hw/riscv-cores/hw/cores/vex2/VexiiRiscv)
+$(CE_VEX2_RTL):
+	@test -f $(RISCV_CORES)/hw/cores/vex2/VexiiRiscv/build.sbt || \
+	  { echo "Error: no VexiiRiscv sources, run: git submodule update --init --recursive hw/riscv-cores"; exit 1; }
 	$(MAKE) -C $(RISCV_CORES) BUILD_DIR=$(BUILD_DIR)/$(BOARD) $@
 
 clean:

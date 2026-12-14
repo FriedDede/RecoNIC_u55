@@ -74,19 +74,21 @@ xvlog $xvlog_opts -d DEBUG -work reco -i $root_dir/hw/reconic/compute/lookside/i
 xvlog $xvlog_opts -d DEBUG -work reco -i $root_dir/hw/reconic/compute/lookside/kernel -f ./kernel.f
 
 # Compute engine (hw/riscv-cores + hw/reconic/compute): same file list as the hardware
-# build (hw/reconic/compute/gen_ce_filelist.py). CE_CORE (vex, mini or snitch), DPA_BOOTROM,
-# CE_VEX_RTL and CE_MINI_RTL come from sim/Makefile (make ce builds the bootrom and the
-# VexRiscv / riscv-mini rtl).
+# build (hw/reconic/compute/gen_ce_filelist.py). CE_CORE (vex, vex2, mini or snitch), DPA_BOOTROM,
+# CE_VEX_RTL, CE_VEX2_RTL and CE_MINI_RTL come from sim/Makefile (make ce builds the bootrom and the
+# VexRiscv / VexiiRiscv / riscv-mini rtl).
 # XSIM selects the xsim workarounds in the PULP sources
 CE_CORE=${CE_CORE:-vex}
 CE_VEX_RTL=${CE_VEX_RTL:-$build_dir/compute_engine/vexriscv/VexRiscvU55.v}
+CE_VEX2_RTL=${CE_VEX2_RTL:-$build_dir/compute_engine/vexiiriscv/VexiiRiscvU55.v}
 CE_MINI_RTL=${CE_MINI_RTL:-$build_dir/compute_engine/riscv_mini/Tile.sv}
-DPA_BOOTROM=${DPA_BOOTROM:-$build_dir/compute_engine/bootrom_$CE_CORE/bootrom.sv}
+DPA_BOOTROM=${DPA_BOOTROM:-$build_dir/compute_engine/bootrom_${CE_CORE%2}/bootrom.sv}   # vex2 runs the vex bootrom
 python3 -I $root_dir/hw/reconic/compute/gen_ce_filelist.py -tool xsim -core $CE_CORE -bootrom $DPA_BOOTROM \
-  -mini-rtl $CE_MINI_RTL -vex-rtl $CE_VEX_RTL
+  -mini-rtl $CE_MINI_RTL -vex-rtl $CE_VEX_RTL -vex2-rtl $CE_VEX2_RTL
 CE_DEFINE=""
 [ "$CE_CORE" = mini ] && CE_DEFINE="-d CE_MINI"
 [ "$CE_CORE" = vex ] && CE_DEFINE="-d CE_VEX"
+[ "$CE_CORE" = vex2 ] && CE_DEFINE="-d CE_VEX2"
 xvlog $xvlog_opts -sv -d XSIM -L xpm -work reco -f ./dpa_inc.f -f ./dpa.f
 
 xvlog $xvlog_opts -sv -L xpm -L $(xil_lib ernic) -L $(xil_lib axi_bram_ctrl) -d DEBUG $CE_DEFINE -work reco -f ./dpa_inc.f \
