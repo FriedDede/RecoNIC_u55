@@ -103,3 +103,5 @@ typedef logic [UserWidth-1:0]       user_t;
  localparam logic [31:0] NODE_IP         = 32'hC0643300;
  localparam logic [47:0] NODE_MAC        = 48'h020A35070000;
 endpackage
+
+typedef enum logic [2:0] { ASYNC_CDC, SAME_CLOCK, SAME_CLOCK_BUFFER, SYNC_CDC } cd_mode;

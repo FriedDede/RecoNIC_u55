@@ -17,6 +17,7 @@ import glob
 import math
 import os
 import re
+import textwrap
 import sys
 
 import matplotlib
@@ -65,6 +66,7 @@ MODE_DESC = {0: "mode 0 (00): header and payload go to HBM, the lane cache is by
              1: "mode 1 (01): header through the lane cache, payload to HBM",
              3: "mode 3 (11): header and payload through the lane cache"}
 L_DESC = "L = lane cache line size (B)"
+MODE_NAME = {0: "no injection", 1: "hybrid", 3: "DDIO"}   # display names of the packet modes (cache matrix / miss-ratio figures)
 # fixed y-axis limits, the same in every figure, mode and run folder (so plots compare at a glance); an axis is widened only if the
 # data of a run goes beyond its limit (a warning is printed)
 YLIM = {"gbps": (0.1, 300), "mpps": (0.1, 300),                       # throughput, log scale, all panels
@@ -531,6 +533,88 @@ def fig_cache(df, out, theme, mode=3):
     save(fig, out, f"cache_m{mode}", theme)
 
 
+def fig_cache_matrix(df, out, theme, modes=(0, 1, 3)):
+    """lane cache lookups per packet (hit / clean miss / dirty miss) vs packet size: rows = packet modes, columns = line size L"""
+    th = theme_rc(theme)
+    ds = {m: p2main(df, m) for m in modes}
+    ds = {m: d[d["cf_hit_pp"].notna()] for m, d in ds.items() if "cf_hit_pp" in d}
+    ds = {m: d for m, d in ds.items() if not d.empty}
+    if not ds:
+        return
+    modes = sorted(ds)
+    Ls = sorted({int(L) for d in ds.values() for L in d["L"].unique()})
+    sizes = sorted({int(s) for d in ds.values() for s in d["size"].unique()})
+    fig, axs = plt.subplots(len(modes), len(Ls), figsize=(5.2 * len(Ls), 3.3 * len(modes)), sharex=True, sharey=True, squeeze=False)
+    series = (("cf_hit_pp", "hit", "pr", "o", "-"), ("cf_missc_pp", "miss, clean victim / empty way", "cache", "s", "-"),
+              ("cf_missd_pp", "miss, dirty victim (write-back)", "ce", "D", "--"))   # dirty drawn last, hollow: in mode 3 it equals the clean misses
+    allv = []
+    for i, m in enumerate(modes):
+        for j, L in enumerate(Ls):
+            ax = axs[i][j]
+            g = ds[m][ds[m]["L"] == L].sort_values("size")
+            for k, lab, comp, mk, ls in series:
+                ax.plot(g["size"], g[k], color=th["col"][comp], marker=mk, ls=ls, lw=2 if ls == "-" else 1.5, ms=5 if ls == "-" else 7,
+                        mfc="none" if ls == "--" else th["col"][comp], label=lab)
+                allv += list(g[k])
+            ax.set_xscale("log", base=2)
+            ax.set_xticks(sizes)
+            ax.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
+            ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+            if i == 0:
+                ax.set_title(f"L = {L} B")
+            if i == len(modes) - 1:
+                ax.set_xlabel("packet size (B)")
+            if j == 0:
+                ax.set_ylabel(f"{MODE_NAME.get(m, f'mode {m}')}\nlookups per packet")
+    lock_y(axs[0][0], "cache_lookups", allv)
+    axs[0][0].legend(fontsize=7, loc="upper left")
+    fig.suptitle("Lane cache lookups per packet by outcome (EC1), rows = packet mode, columns = line size L\n"
+                 + "\n".join(f"{MODE_NAME.get(m, m)} = {MODE_DESC[m]}" for m in modes if m in MODE_DESC) + "\n" + textwrap.fill(P2_DESC, 140), fontsize=8)
+    fig.tight_layout(rect=(0, 0, 1, 0.935))
+    save(fig, out, "cache_matrix", theme)
+
+
+def fig_cache_missratio(df, out, theme, modes=(0, 1, 3)):
+    """lane cache miss ratio (clean + dirty misses / lookups) vs packet size, all packet modes on one graph, one graph per line size L"""
+    th = theme_rc(theme)
+    mcol = {0: "design", 1: "pw", 3: "ce"}
+    mmark = {0: "o", 1: "s", 3: "D"}
+    ds = {}
+    for m in modes:
+        d = p2main(df, m)
+        if "cf_hit_pp" in d and d["cf_hit_pp"].notna().any():
+            ds[m] = d[d["cf_hit_pp"].notna()]
+    if not ds:
+        return
+    Ls = sorted({int(L) for d in ds.values() for L in d["L"].unique()})
+    sizes = sorted({int(x) for d in ds.values() for x in d["size"]})
+    fig, axs = plt.subplots(1, len(Ls), figsize=(5.2 * len(Ls), 4.4), sharey=True, squeeze=False)
+    for j, L in enumerate(Ls):
+        ax = axs[0][j]
+        for m, d in ds.items():
+            g = d[d["L"] == L].sort_values("size")
+            if g.empty:
+                continue
+            miss = g["cf_missc_pp"].fillna(0) + g["cf_missd_pp"].fillna(0)
+            tot = g["cf_hit_pp"].fillna(0) + miss
+            ax.plot(g["size"], 100 * miss / tot.where(tot > 0), color=th["col"][mcol.get(m, "tx")], marker=mmark.get(m, "o"),
+                    lw=2, ms=6, label=MODE_NAME.get(m, f"mode {m}"))
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(sizes)
+        ax.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
+        ax.xaxis.set_minor_locator(matplotlib.ticker.NullLocator())
+        ax.set_xlabel("packet size (B)")
+        ax.set_title(f"L = {L} B")
+        ax.set_ylim(0, 100)
+    axs[0][0].set_ylabel("miss ratio (%) = misses / lookups")
+    axs[0][0].legend(fontsize=8, loc="upper left")
+    fig.suptitle("Lane cache miss ratio (EC1), all cache users, clean + dirty misses, one graph per line size L", fontsize=10, fontweight="bold")
+    fig.text(0.5, -0.02, "\n".join(f"{MODE_NAME.get(m, m)} = {MODE_DESC[m]}" for m in modes if m in MODE_DESC) + "\n"
+             + textwrap.fill(P2_DESC + "; " + L_DESC, 150), ha="center", va="top", fontsize=7, color=th["text2"])
+    fig.tight_layout()
+    save(fig, out, "cache_missratio", theme)
+
+
 def p2_table(lines, p2, mode):
     """Profile 2 saturated table of one packet mode"""
     lines.append(f"Profile 2 (loopback firmware, saturated RX, {MODE_DESC.get(mode, f'mode {mode}')}): per lane. cache = busiest cache resource "
@@ -606,6 +690,8 @@ def main():
             fig_throughput(dp, out, t, "mpps", m)
             fig_cache(dp, out, t, m)
             fig_ce_cycles(dp, out, t, m)
+        fig_cache_matrix(dp, out, t, sorted(int(x) for x in p2m))
+        fig_cache_missratio(dp, out, t, sorted(int(x) for x in p2m))
         fig_latency(dp, out, t)
         fig_stages(dp, out, t, "ns")
         fig_stages(dp, out, t, "cycles")

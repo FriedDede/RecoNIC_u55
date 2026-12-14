@@ -105,12 +105,14 @@ logic internal_axis_rstn;
 assign internal_axis_rstn = axis_rstn;
 
 // descriptor memory clock domain
+localparam cd_mode DESC_CLK_DOM_MODE = SAME_CLOCK;
 logic desc_mem_clk;
 logic desc_mem_reset_n;
-assign desc_mem_clk     = axis_aclk;
+assign desc_mem_clk     = axis_aclk;         
 assign desc_mem_reset_n = internal_axis_rstn;
 
 // cache memory clock domain
+localparam cd_mode CACHE_CLK_DOM_MODE = SAME_CLOCK;
 logic cache_arstn;
 logic cache_aclk;
 logic cache_pu_rstn [dpa_pkg::DRAM_CH_NUMBER];
@@ -226,14 +228,14 @@ AXI_BUS #(
   .AXI_USER_WIDTH (dpa_pkg::ce_UserWidth)
 ) axi_ctrl_cdc2mem ();
 
-axi_cdc_intf #(
-  .AXI_ID_WIDTH   (dpa_pkg::IdWidth),
-  .AXI_ADDR_WIDTH (dpa_pkg::ce_AddrWidth),
-  .AXI_DATA_WIDTH (dpa_pkg::ce_DataWidth),
-  .AXI_USER_WIDTH (dpa_pkg::ce_UserWidth),
-  .LOG_DEPTH(3),
-  .SYNC_STAGES(2)
-) axi_cdc_ctrl_desc (
+  axi_cdc_intf #(
+    .AXI_ID_WIDTH   (dpa_pkg::IdWidth),
+    .AXI_ADDR_WIDTH (dpa_pkg::ce_AddrWidth),
+    .AXI_DATA_WIDTH (dpa_pkg::ce_DataWidth),
+    .AXI_USER_WIDTH (dpa_pkg::ce_UserWidth),
+    .LOG_DEPTH(3),
+    .SYNC_STAGES(2)
+  ) axi_cdc_ctrl_desc (
     .src_clk_i  (axil_aclk),
     .src_rst_ni (axil_rstn),
     .src        (axi_ctrl_to_desc),
@@ -241,7 +243,7 @@ axi_cdc_intf #(
     .dst_clk_i  (desc_mem_clk),
     .dst_rst_ni (desc_mem_reset_n),
     .dst        (axi_ctrl_cdc2mem)
-);
+  );
 
 // host ID (dpa_pkg::IdWidth) zero-extended to the CE ID width on the way in,
 // truncated back on B/R: the mux returns the ID it was given, so nothing is lost

@@ -81,6 +81,10 @@ def collect(core, bootrom, core_rtl, roots):
   rel_srcs, rel_hdrs = gf.scan()
   sources = [os.path.join(gf.REPO, s) for s in rel_srcs]
   headers = [os.path.join(gf.REPO, h) for h in rel_hdrs]
+  # reconic headers (e.g. cache_subsystem/cache_ooo_qt.svh), included by name from their own directory
+  for sub in ('cache_subsystem', 'packet_writer', 'dma', 'dpa'):
+    d = os.path.join(compute_dir, sub)
+    headers += [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith('.svh') and os.path.isfile(os.path.join(d, f))]
   sources += reconic_sources() + [CE_TOP[core], bootrom]
   # generated core rtl: riscv-mini Tile (chisel), VexRiscvU55 (SpinalHDL)
   if core_rtl:

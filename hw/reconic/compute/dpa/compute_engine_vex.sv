@@ -39,6 +39,14 @@ module compute_engine_vex
     input   logic desc_axim_reset_n
 );
 
+// core clock domain mode. The core and cluster clocks are equal in the default build (250/250), so the core
+// runs on the cluster clock and the core -> cluster CDC is bypassed (wrapper SAME_CLOCK). Only ASYNC_CDC and
+// SAME_CLOCK are implemented.
+localparam cd_mode CE_CLK_DOM_MODE = SAME_CLOCK;
+if (CE_CLK_DOM_MODE != ASYNC_CDC && CE_CLK_DOM_MODE != SAME_CLOCK) begin : gen_ce_clk_dom_mode_check
+    $error("CE_CLK_DOM_MODE: only ASYNC_CDC and SAME_CLOCK are implemented");
+end
+
 localparam CORE_NUMBER          = dpa_pkg::CORE_NUMBER       ;
 localparam CLUSTER_NUMBER       = dpa_pkg::CLUSTER_NUMBER    ;
 localparam DRAM_CH_NUMBER       = dpa_pkg::DRAM_CH_NUMBER    ;
@@ -188,7 +196,8 @@ for ( genvar i=0; i<CLUSTER_NUMBER; ++i) begin  : vex_cluster_gen
             .AxiAddrWidth   ( AxiAddrWidth   ),
             .AxiDataWidth   ( AxiDataWidth   ),
             .AxiUserWidth   ( AxiUserWidth   ),
-            .AxiIdWidth     ( AxiIdWidthVex  )
+            .AxiIdWidth     ( AxiIdWidthVex  ),
+            .SAME_CLOCK     ( CE_CLK_DOM_MODE == SAME_CLOCK )
         ) i_vex (
             .clk_core_i     ( clk_core[i][j]   ),
             .clk_cluster_i  ( clk_cluster[i]   ),

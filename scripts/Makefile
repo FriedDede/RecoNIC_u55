@@ -19,7 +19,9 @@
 #                                   # use that directory's bootrom.sv
 #    make build_nic CE_CORE=mini    # riscv-mini (or snitch) compute engine instead of VexRiscv
 #    make build_nic CE_FREQ_CORE=200 CE_FREQ_CLUSTER=100
-#                                   # compute engine clocks in MHz (default 250 / 250)
+#                                   # compute engine clocks in MHz (default 250 / 250);
+#                                   # different values need CE_CLK_DOM_MODE = ASYNC_CDC
+#                                   # in compute_engine_<core>.sv (checked by check_ce_clocks)
 #    make mcs                       # convert $(BUILD_DIR)/$(BOARD)/bitstream/
 #                                   # open_nic_shell.bit to .mcs (same dir)
 #    make mcs BITSTREAM=foo.bit     # convert another bitstream
@@ -48,6 +50,11 @@ CE_CORE     ?= vex
 # compute engine clocks in MHz (cores, cluster crossbar), generated from the 250 MHz axis_aclk
 CE_FREQ_CORE    ?= 250
 CE_FREQ_CLUSTER ?= 250
+# core <-> cluster clock-domain mode, read from `localparam cd_mode CE_CLK_DOM_MODE` of the selected
+# compute engine. SAME_CLOCK runs the cores on the cluster clock (no CDC): CE_FREQ_CORE is then not
+# used and must equal CE_FREQ_CLUSTER, checked by check_ce_clocks. Other frequencies need ASYNC_CDC.
+CE_RTL          = $(ROOT_DIR)/hw/reconic/compute/dpa/compute_engine_$(CE_CORE).sv
+CE_CLK_DOM_MODE = $(shell sed -n 's/^ *localparam *cd_mode *CE_CLK_DOM_MODE *= *\([A-Z_]*\) *;.*/\1/p' $(CE_RTL) 2>/dev/null)
 RISCV_CORES := $(ROOT_DIR)/hw/riscv-cores
 CE_BUILD_DIR = $(BUILD_DIR)/$(BOARD)/compute_engine
 # Directory of the bootrom.sv (module bootrom) compiled into the compute engine.
@@ -88,9 +95,9 @@ VIVADO_ARGS = -board $(BOARD) -max_pkt_len $(MAX_PKT_LEN) -jobs $(JOBS) \
               $(if $(filter mini,$(CE_CORE)),-ce_mini_rtl $(CE_MINI_RTL)) \
               $(if $(filter vex,$(CE_CORE)),-ce_vex_rtl $(CE_VEX_RTL))
 
-.PHONY: build_nic mcs program_fpga_bit program_fpga_mcs check_target_id synth project clean FORCE
+.PHONY: build_nic mcs program_fpga_bit program_fpga_mcs check_target_id check_ce_clocks synth project clean FORCE
 
-build_nic: $(CE_DEPS)
+build_nic: check_ce_clocks $(CE_DEPS)
 	cd $(SMARTNIC_SCRIPT_DIR); $(VIVADO) -mode batch -source build.tcl -tclargs $(VIVADO_ARGS) < /dev/null
 ifeq ($(IMPL),1)
 	mkdir -p $(BITSTREAM_DIR)
@@ -111,6 +118,15 @@ program_fpga_mcs: check_target_id
 
 check_target_id:
 	@test -n "$(TARGET_ID)" || { echo "Error: set TARGET_ID=<hw target name ID>"; exit 1; }
+
+# SAME_CLOCK (no core <-> cluster CDC) is only correct when both clocks have the same frequency
+check_ce_clocks:
+	@test -n "$(CE_CLK_DOM_MODE)" || { echo "Error: CE_CLK_DOM_MODE not found in $(CE_RTL)"; exit 1; }
+	@if [ "$(CE_CLK_DOM_MODE)" = SAME_CLOCK ] && [ "$(CE_FREQ_CORE)" != "$(CE_FREQ_CLUSTER)" ]; then \
+	  echo "Error: $(notdir $(CE_RTL)) has CE_CLK_DOM_MODE = SAME_CLOCK (cores on the cluster clock), but"; \
+	  echo "       CE_FREQ_CORE=$(CE_FREQ_CORE) != CE_FREQ_CLUSTER=$(CE_FREQ_CLUSTER). Use equal frequencies or set ASYNC_CDC."; \
+	  exit 1; fi
+	@echo "CE clocks: $(CE_CLK_DOM_MODE), core $(CE_FREQ_CORE) MHz, cluster $(CE_FREQ_CLUSTER) MHz"
 
 synth:
 	$(MAKE) build_nic SYNTH=1 IMPL=0
